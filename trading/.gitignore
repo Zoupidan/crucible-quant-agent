@@ -1,0 +1,23 @@
+# 密钥与运行态——绝不入库
+agent.env
+# 2026-09-13 凭据事故修复：后缀变体（.tmp/.pre_sync_*/.bak）此前未被覆盖
+agent.env.*
+*.env.bak
+!agent.env.example
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+logs/
+state/
+ocwork/
+backtests/
+backup/
+evolution/self_backups/
+# D134 工单账本/看门狗审计（C 类运行态，永不入库；停机保留、回滚不删）
+evolution/tickets.jsonl
+evolution/watchdog.jsonl
+evolution/archive/
+\?\?\?\?/
+agent.env.bak

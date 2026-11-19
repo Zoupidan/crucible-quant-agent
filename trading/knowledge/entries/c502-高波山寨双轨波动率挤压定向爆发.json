@@ -1,0 +1,84 @@
+{
+  "name": "高波山寨双轨波动率挤压定向爆发",
+  "family": "波动率动力学/挤压突破",
+  "idea": "针对高 Beta 山寨合约（1000PEPE/DOGE/SOL 等）波动率聚集与极端脉冲特征：结合布林带（基于标准差）与肯特纳通道（基于 ATR）构建双轨波动率挤压指标。当布林带完全内嵌于肯特纳通道内部时，表明波动率已进入异常收敛状态（能量蓄积期）。当布林带重新突破肯特纳通道向外扩张，且动量振荡指标（如线性回归斜率或 MACD 柱）释放强方向信号时，触发激进动量突破入场。结合 1-100x 动态杠杆，在极窄的通道中轨或对侧轨止损保护下，以极高资金效率捕获单边主升/主跌浪。",
+  "market_state": "高 Beta 山寨币在经历长时间低波动横盘、缩量沉寂后的波动率临界释放期",
+  "invalidation": "假突破磨损（突破后成交量无法放大，价格在 2 根 Bar 内重回通道内部且带宽重新收缩）；无流动性的死币或做市商恶意双向插针",
+  "params": [
+    {
+      "name": "bb_length",
+      "default": 20,
+      "low": 10,
+      "high": 40,
+      "desc": "布林带计算周期"
+    },
+    {
+      "name": "bb_mult",
+      "default": 2.0,
+      "low": 1.5,
+      "high": 3.0,
+      "desc": "布林带标准差乘数"
+    },
+    {
+      "name": "kc_length",
+      "default": 20,
+      "low": 10,
+      "high": 40,
+      "desc": "肯特纳通道 ATR 周期"
+    },
+    {
+      "name": "kc_mult",
+      "default": 1.5,
+      "low": 1.0,
+      "high": 2.5,
+      "desc": "肯特纳通道 ATR 乘数"
+    },
+    {
+      "name": "squeeze_min_bars",
+      "default": 5,
+      "low": 2,
+      "high": 15,
+      "desc": "布林带内嵌于肯特纳通道的最小连续压缩根数"
+    },
+    {
+      "name": "momentum_threshold",
+      "default": 0.02,
+      "low": 0.005,
+      "high": 0.08,
+      "desc": "释放点动量斜率与放量突破过滤阈值"
+    }
+  ],
+  "markets": [
+    "crypto"
+  ],
+  "topic": "波动率动力学：高 Beta 标的双轨通道（Bollinger/Keltner）波动率压缩与动量定向爆发",
+  "cycle": 502,
+  "source": "research",
+  "at": "2026-08-27T17:30:00+08:00",
+  "factor_meta": {
+    "asset_type": "factor_card",
+    "factor_type": "discrete",
+    "formula": "Formula[高波山寨双轨波动率挤压定向爆发]: 针对高 Beta 山寨合约（1000PEPE/DOGE/SOL 等）波动率聚集与极端脉冲特征：结合布林带（基于标准差）与",
+    "signal_ref": "squeeze_breakout_trigger_v1",
+    "data_dependency": [
+      "open",
+      "high",
+      "low",
+      "close"
+    ],
+    "suitable_timeframes": [
+      "5m",
+      "15m",
+      "1h",
+      "4h"
+    ],
+    "status": "active",
+    "direction_prior": 1,
+    "eval_profile": {
+      "ic_mean": null,
+      "rank_ic": null,
+      "turnover": null,
+      "quantile_spread": null
+    }
+  }
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=HK Trading Research Agent (State Graph, free-model LLM)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/trading/agent
+EnvironmentFile=/home/ubuntu/trading/agent.env
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/agent/main.py
+Restart=always
+RestartSec=10
+SyslogIdentifier=trading-agent
+# 资源保护（4G 内存服务器）
+MemoryMax=1G
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

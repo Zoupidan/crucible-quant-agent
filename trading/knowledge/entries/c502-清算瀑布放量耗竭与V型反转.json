@@ -1,0 +1,78 @@
+{
+  "name": "清算瀑布放量耗竭与V型反转",
+  "family": "清算特征/非理性脉冲",
+  "idea": "基于杠杆穿仓清算链条与订单簿真空修复机理：在剧烈单边行情中，连续触发的强制平仓（Liquidation Cascades）迫使交易所风控引擎以市价单形式无差别砸盘，造成价格与成交量的极端非理性脉冲。当清算进入耗竭阶段，表现为成交量达到历史均值的数倍高潮（Volume Climax）、K线波幅显著超越正常 ATR 分位数，且随后出现抛压断崖式萎缩。高杠杆爆仓盘出清后，上方订单簿呈现流动性真空，极易触发爆发性的 V 型反弹（或顶部暴拉清算后的剧烈崩塌）。以耗竭极值作为硬止损点，博取极速均值回归红利。",
+  "market_state": "恐慌恐慌踩踏底、极端宏观事件冲击后的流动性断崖清算，或高杠杆合约的瞬时插针洗盘",
+  "invalidation": "系统性不可逆崩溃（协议破产、稳定币脱锚、交易所停止提现等导致买盘彻底消失的死循环）；清算第二波再度放量击穿耗竭 K 线极值",
+  "params": [
+    {
+      "name": "vol_climax_mult",
+      "default": 3.5,
+      "low": 2.0,
+      "high": 6.0,
+      "desc": "成交量高潮相对移动均量的放大倍数"
+    },
+    {
+      "name": "range_atr_mult",
+      "default": 3.0,
+      "low": 1.8,
+      "high": 5.5,
+      "desc": "极端单根 K 线波幅相对 ATR 的倍数"
+    },
+    {
+      "name": "rebound_lookback",
+      "default": 12,
+      "low": 4,
+      "high": 36,
+      "desc": "清算瀑布识别与极值回看窗口（K线根数）"
+    },
+    {
+      "name": "v_reclaim_ratio",
+      "default": 0.5,
+      "low": 0.3,
+      "high": 0.8,
+      "desc": "反转 K 线收盘价对瀑布实体/影线的收复比例"
+    },
+    {
+      "name": "max_hold_bars",
+      "default": 8,
+      "low": 3,
+      "high": 24,
+      "desc": "V反快速套利最大持仓根数"
+    }
+  ],
+  "markets": [
+    "crypto"
+  ],
+  "topic": "清算动力学：强制平仓连环瀑布、成交量耗竭高潮与订单簿真空 V 型弹性反转",
+  "cycle": 502,
+  "source": "research",
+  "at": "2026-08-27T17:30:00+08:00",
+  "factor_meta": {
+    "asset_type": "factor_card",
+    "factor_type": "discrete",
+    "formula": "wick_ratio > thr && volume > SMA(volume, n)*mult",
+    "signal_ref": "liquidation_spike_rejection_v1",
+    "data_dependency": [
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume"
+    ],
+    "suitable_timeframes": [
+      "5m",
+      "15m",
+      "1h",
+      "4h"
+    ],
+    "status": "active",
+    "direction_prior": -1,
+    "eval_profile": {
+      "ic_mean": null,
+      "rank_ic": null,
+      "turnover": null,
+      "quantile_spread": null
+    }
+  }
+}

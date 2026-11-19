@@ -1,0 +1,10 @@
+def signal(closes,highs,lows,volumes,taker_delta,cvd_norm,p):
+    wr=float(p['wick_ratio']);out=[0]*len(closes)
+    for i in range(1,len(closes)):
+        rng=highs[i]-lows[i]
+        if rng<=0:continue
+        bt=max(closes[i],closes[i-1]);bb=min(closes[i],closes[i-1])
+        lw=bb-lows[i];uw=highs[i]-bt
+        if lw>rng*wr and taker_delta[i]>0:out[i]=1
+        elif uw>rng*wr and taker_delta[i]<0:out[i]=-1
+    return out

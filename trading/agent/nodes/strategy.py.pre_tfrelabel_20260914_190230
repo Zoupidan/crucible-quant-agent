@@ -1,0 +1,1339 @@
+"""假设生成节点：因子中台组合提案 + 知识库 + 种群变异 + LLM 提案 + 网格多样性。
+
+【核心演化架构（2026-08-30 因子中台改造）】：
+1. 标的严格限定：以 BTCUSDT 专注（单标的硬约束）。
+2. 组合策略优先：优先提出 factor_combo（多因子加权合成 / 投票共识 / 状态门控）。
+3. 注入因子库与因子评价元数据（IC / Rank IC / 状态依赖 IC / 相关性）。
+4. 兼容 D-012 自创因子插件通道 (new_signal) 经沙箱三道门注册。
+"""
+import config
+from config import (CRYPTO_TFS, D_EVOLUTION, D_KNOWLEDGE_ENTRIES, D_STRATEGIES, KEEP_LESSONS,
+                    FROZEN_TEMPLATES)
+import json
+import logging
+import os
+from pathlib import Path
+import random
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+log = logging.getLogger("strategy")
+
+import ceo_controls
+import factor_combo
+import llm
+import params
+import population
+import template_breaker
+from state import read_json, write_json_atomic
+
+
+def _top_level_spans(text: str) -> List[Tuple[str, int, int]]:
+    """扫描文本中所有顶层平衡括号块，返回 [(opener, start, end)]。"""
+    spans, stack = [], []
+    in_str = esc = False
+    for i, c in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c in "[{":
+            stack.append((c, i))
+        elif c in "]}":
+            if not stack:
+                continue
+            o, s = stack.pop()
+            if (o, c) not in (("[", "]"), ("{", "}")):
+                stack.clear()
+                continue
+            if not stack:
+                spans.append((o, s, i + 1))
+    return spans
+
+
+def _parse_proposal_array(text: str) -> Optional[List[Dict[str, Any]]]:
+    """数组优先的提案解析。"""
+    if not text:
+        return None
+    t = text.replace("```json", " ").replace("```", " ")
+    best = None
+    for opener, s, e in _top_level_spans(t):
+        if opener != "[":
+            continue
+        try:
+            v = json.loads(t[s:e])
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(v, list) and (best is None or e - s > best[2] - best[1]):
+            best = (v, s, e)
+    if best is not None:
+        arr = [x for x in best[0] if isinstance(x, dict)]
+        return arr or None
+    try:
+        d = llm.extract_json(t)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(d, dict):
+        for k in ("strategies", "specs", "proposals", "combos"):
+            if isinstance(d.get(k), list):
+                return [x for x in d[k] if isinstance(x, dict)]
+        if d.get("new_signal") or d.get("template"):
+            return [d]
+        return None
+    if isinstance(d, list):
+        arr = [x for x in d if isinstance(x, dict)]
+        return arr or None
+    return None
+
+
+def _spec_has_frozen(s: Dict[str, Any]) -> bool:
+    """D-020：spec 顶层或 combo 内层(gate/filter)是否携带冻结基因。"""
+    tpl = s.get("template")
+    if tpl in FROZEN_TEMPLATES:
+        return True
+    if tpl == "combo":
+        p = s.get("params") or {}
+        for side in ("gate", "filter"):
+            if ((p.get(side) or {}).get("template")) in FROZEN_TEMPLATES:
+                return True
+    return False
+
+
+def spec_key(s: Dict[str, Any]) -> Tuple:
+    """D-020 语义去重键=(模板,标的,周期,规范化参数)，忽略 rationale/浮点尾差。"""
+    tpl = s.get("template")
+    sym = s.get("symbol", "BTCUSDT")
+    tf = s.get("tf", "15m")
+    p = s.get("params") or {}
+    if tpl == "factor_combo":
+        factors = p.get("factors") or []
+        f_tuples = []
+        for f in factors:
+            if isinstance(f, dict):
+                f_name = str(f.get("name", ""))
+                f_w = round(float(f.get("weight", 0.0)), 4)
+                f_d = int(f.get("direction", 1))
+                f_p = json.dumps(f.get("params", {}), sort_keys=True)
+                f_tuples.append((f_name, f_w, f_d, f_p))
+        f_tuples.sort()
+        method = p.get("method", "weighted_score")
+        th = round(float(p.get("score_threshold", 0.5)), 4)
+        gate = str(p.get("state_gate"))
+        sl = round(float(p.get("sl", 0.0)), 4)
+        tp = round(float(p.get("tp", 0.0)), 4)
+        trail = round(float(p.get("trail", 0.0)), 4)
+        return ("factor_combo", sym, tf, tuple(f_tuples), method, th, gate, sl, tp, trail)
+    try:
+        ps = tuple(sorted((k, round(float(v), 10)) for k, v in p.items()))
+    except Exception:  # noqa: BLE001
+        ps = json.dumps(p, sort_keys=True, default=str)
+    return (tpl, sym, tf, ps)
+
+
+def _normalize(proposal: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """D-003 硬边界：唯一合法出线模板 = factor_combo。
+
+    单因子内置模板、沙箱插件名、双组件 combo、rotation 一律在入口拒绝——
+    单因子仅具备弱预测性，严禁作为独立策略（终审按单因子杀）。
+    插件与新信号通道由各自的 factor_combo 包装器调用本函数；
+    插件名只允许作为组合因子（factors[i].name）出现。
+    已熔断（template_breaker）与冻结（FROZEN_TEMPLATES）模板因不再进入
+    单因子分支而天然根除。"""
+    if not isinstance(proposal, dict):
+        return None
+    template = proposal.get("template")
+    if template != "factor_combo":
+        return None
+    if ceo_controls.is_paused(template):
+        return None
+
+    # 宪法硬约束 C1：单标的硬约束，严格锁定 BTCUSDT
+    symbol = "BTCUSDT"
+    tf = str(proposal.get("tf", "15m"))
+    # 周期硬约束：只允许 5m/15m/1h/4h；1m 噪声比过高、1d 及以上超限
+    if tf not in ("5m", "15m", "1h", "4h"):
+        tf = "15m"
+
+    # 因子组合模板 (factor_combo) 规范化
+    p = proposal.get("params", {})
+    if not isinstance(p, dict):
+        return None
+    factors_raw = p.get("factors")
+    if not isinstance(factors_raw, list) or not factors_raw:
+        return None
+    norm_factors = []
+    unknown_factors = []
+    for f in factors_raw:
+        if not isinstance(f, dict) or not f.get("name"):
+            continue
+        fname = str(f["name"]).strip()
+        # T3 硬门（2026-09-12）：因子存在性校验。
+        # 生成层是幻觉的唯一入口 —— LLM 会编造 `taker_exhaustion_climax_v1`
+        # 这类不存在（或 `_v1_v1` 双后缀拼接错误）的因子名。不在册的因子在
+        # 回测层必然报错（factor_combo.compute_factor_series 抛 ValueError），
+        # 若放任其流到那里，浪费整轮算力且会固化成"历史候选"污染回填。
+        # 此处做**机械**存在性判断（含 _v1 归一化与双后缀纠正），不做模糊匹配，
+        # 也不做质量判断 —— 质量交给养蛊竞争。
+        if not factor_combo.factor_exists(fname):
+            unknown_factors.append(fname)
+            continue
+        if ceo_controls.is_paused(fname):
+            continue
+        if template_breaker.is_banned(fname):
+            # D-003 裁决（2026-09-06 主控终局工单）：熔断裁决对象是"信号身份"，
+            # banned 模板名不得借组合因子名偷渡回流——整条提案拒绝（不允许
+            # 丢弃 banned 因子后以残缺组合洗白）。"组合中 rsi 有价值"的旧诉求
+            # 由合并通道承接：思路注册为沙箱因子后作为 factor_combo 组件出线。
+            return None
+        try:
+            w = max(0.0001, float(f.get("weight", 0.5)))
+        except (ValueError, TypeError):
+            w = 0.5
+        d = 1 if int(f.get("direction", 1)) >= 0 else -1
+        fparams = f.get("params", {}) if isinstance(f.get("params"), dict) else {}
+        norm_factors.append({
+            "name": fname,
+            "weight": w,
+            "direction": d,
+            "params": fparams,
+        })
+    if not norm_factors:
+        # T3：一个都不在册 → 整条拒绝。不因"丢弃未知因子后还剩别的"而放行，
+        # 与 template_breaker.is_banned 的"防残缺组合洗白"同一原则。
+        if unknown_factors:
+            try:
+                _log_strategy_reject(unknown_factors)
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+    # L1 权重归一化
+    tot_w = sum(f["weight"] for f in norm_factors)
+    if tot_w > 1e-6:
+        for f in norm_factors:
+            f["weight"] = round(f["weight"] / tot_w, 4)
+
+    method = p.get("method", "weighted_score")
+    if method not in ("weighted_score", "voting"):
+        method = "weighted_score"
+    score_th = float(p.get("score_threshold", 0.5))
+    score_th = max(0.1, min(2.0, round(score_th, 4)))
+    state_gate = proposal.get("state_gate") if proposal.get("state_gate") in ("vol_squeeze", "vol_expand", "trend_up", "trend_down") else p.get("state_gate")
+    if state_gate not in ("vol_squeeze", "vol_expand", "trend_up", "trend_down"):
+        state_gate = None
+
+    norm_p: Dict[str, Any] = {
+        "factors": norm_factors,
+        "method": method,
+        "score_threshold": score_th,
+        "state_gate": state_gate,
+    }
+    if "sl" in p:
+        norm_p["sl"] = max(0.005, min(0.15, round(float(p["sl"]), 4)))
+    if "tp" in p:
+        norm_p["tp"] = max(0.005, min(0.25, round(float(p["tp"]), 4)))
+    if "trail" in p:
+        norm_p["trail"] = max(0.012, min(0.10, round(float(p["trail"]), 4)))
+
+    # 因果 4 元组补全与提炼
+    hypo = str(proposal.get("microstructural_hypothesis") or proposal.get("rationale") or "").strip()
+    if not hypo:
+        factor_names = "+".join(f["name"] for f in norm_factors)
+        hypo = f"{factor_names} 因子合成驱动，微观量价动量与流动性吸收假说"
+    falsify = str(proposal.get("falsification_boundary") or "").strip()
+    if not falsify:
+        sl_desc = f"SL={norm_p.get('sl', 0.02):.1%}"
+        falsify = f"微观量价动量失衡方向逆转或触及单调止损线({sl_desc})"
+
+    return {
+        "template": "factor_combo",
+        "symbol": symbol,
+        "tf": tf,
+        "microstructural_hypothesis": hypo,
+        "state_gate": state_gate,
+        "falsification_boundary": falsify,
+        "params": norm_p,
+        "rationale": str(proposal.get("rationale", ""))[:200] or hypo[:200],
+    }
+
+
+# ── D-028 移动止损带（2026-09-12 根因修复）────────────────────────────────
+# 背景：prompt 与 params.OPTIONAL_BOUNDS 允许 trail ∈ [0.012, 0.10]，但全部 7 处
+# 生成路径此前一律硬编码 trail ∈ {0.015, 0.018, 0.020} —— 恰是旧规则
+# "trail >= sl" 的**最小合法值**（即 trail == sl）。
+#
+# 实测（BTCUSDT 15m，恒定多头探针，5 年样本；见
+# docs/FINDING_2026-09-12_TRAILING_STOP_PAYOFF_ROOT_CAUSE.md）：
+#
+#   trail   tp     trail/tp  赔率    追踪/止盈命中比
+#   0.018  0.054     0.33    1.54    2763 : 226  (12.2 : 1)
+#   0.030  0.054     0.56    2.05     706 : 340  ( 2.1 : 1)
+#   0.050  0.054     0.93    3.05     111 : 370  ( 0.3 : 1)
+#   0.080  0.054     1.48    2.90       0 : 370
+#
+# **真正的机理是 trail 与 tp 的关系**：trail 远小于 tp 时，移动止损在价格回吐
+# trail 幅度时就把赢家砍掉，止盈几乎不可达（命中比 12:1），实绩赢幅≈trail 而非 tp。
+# 故合意区间是 trail/tp ≳ 0.6（最优约 0.9~1.5），绝对下限由 D-028 的 1.2% 提到 3.0%。
+_TRAIL_BAND: Tuple[float, ...] = (0.035, 0.050, 0.080, 0.060)
+
+
+def _pick_trail(sl: Any, idx: int, tp: Any = None) -> float:
+    """按轮转索引选取移动止损（D-028 根因修复）。
+
+    下限 = `max(0.030, sl, 0.55×tp)`，取 `_TRAIL_BAND` 轮转值，夹到
+    `OPTIONAL_BOUNDS` 上限 0.10 内。
+
+    三条约束的来源（均为实测，见上方表）：
+      1. `>= 0.030`  ：旧 0.012 地板只保证"非微小"，不足以让利润奔跑；
+      2. `>= sl`     ：移动止损不得比初始止损更紧（否则逻辑不自洽）；
+      3. `>= 0.55×tp`：**关键**——trail/tp 过低时止盈被移动止损抢跑，
+                       实绩赢幅塌缩到 ≈trail（实测命中比 12:1，赔率 1.54）。
+
+    ⚠️ **参数域内部冲突（已记录，未擅自改 bounds）**：`params.OPTIONAL_BOUNDS` 允许
+    `sl ∈ [0.005, 0.15]`、`tp ∈ [0.005, 0.20]`，而 `trail ∈ [0.012, 0.10]`。因此当
+    `sl > 0.10` 或 `tp > 0.1818` 时，上述下限**在参数域内不可满足**，函数只能返回
+    上界 0.10（此时 trail < sl）。生成器侧通过只用 `sl ∈ {0.012,0.015,0.018}` 规避，
+    并由 `tests/test_signal_state_and_trail_band.py` 的
+    `test_generator_stays_inside_satisfiable_parameter_domain` 机械锁死。
+    彻底解法需放宽 trail 上限（会改变 `params._factor_combo_distance` 的出场维跨度、
+    进而影响去重判定），属独立变更，见问题台账。
+    """
+    base = _TRAIL_BAND[idx % len(_TRAIL_BAND)]
+    try:
+        s = float(sl or 0.0)
+    except (TypeError, ValueError):
+        s = 0.0
+    try:
+        t = float(tp or 0.0)
+    except (TypeError, ValueError):
+        t = 0.0
+    floor = max(0.030, s, 0.55 * t)
+    return round(min(0.10, max(floor, base)), 4)
+
+
+# ── D-001 非对称出场几何带（2026-09-12 根因修复续）─────────────────────────
+# 与 `trail` 同一类缺陷：`sl`/`tp` 同样被硬编码在**允许域的低分位**。
+# `params.OPTIONAL_BOUNDS` 允许 sl∈[0.005,0.15]、tp∈[0.005,0.20]，但全部生成路径
+# 只发 sl∈{0.012,0.015,0.018}、tp∈{0.048,0.054,0.060} —— **tp 仅落在 22~28 分位**。
+#
+# 实测（BTCUSDT 15m，方向持续化后的几何，精细扫描 45 组）：
+#   sl=0.018 tp=0.054（旧硬编码）      : E ≈ +0.075~0.158，赔率 2.18~2.70 → 过不了 E>=0.20
+#   sl=0.018 tp=0.096 trail=0.080      : **E=+0.2544** 赔率 3.90 WR 0.256 TPY 131  ✓ 过门
+#   sl=0.018 tp=0.084 trail=0.080      : **E=+0.2150** 赔率 3.86 WR 0.250 TPY 154  ✓ 过门
+#   sl=0.018 tp=0.108 trail=0.080      : **E=+0.2468** 赔率 4.11 WR 0.244 TPY 124  ✓ 过门
+#   sl=0.014 tp=0.132 trail=0.080      : **E=+0.2470** 赔率 5.33 WR 0.197 TPY 141  ✓ 过门
+#   仅限 D-001 文中 TP<=7.5% 时最大 E≈+0.172 → **单靠几何永远过不了门**
+# **9/45 组三元门全过（TPY>=120 ∧ E>=0.20R ∧ 赔率>=2.0），全部落在 tp∈[0.084,0.132]；
+#   沿用旧 tp=0.054 时 0/45。**
+#
+# 合规性：D-001 的赔率设计要求是 **2.5:1 ~ 6:1**，而 `tp = sl × 设计赔率`。
+# sl=0.018 配 tp=0.096 即 5.33:1，**在 D-001 赔率带内**。D-001 文中
+# "TP = 4.5%~7.5%" 只对应赔率 2.5~4.2，与其自身 6:1 上界并不自洽 ——
+# 本带以**赔率带**（`tp/sl ∈ [2.5, 6.0]`）为准，并由单测机械锁死。
+_EXIT_GEOMETRY_BAND: Tuple[Tuple[float, float], ...] = (
+    (0.018, 0.055),   # 3.06:1
+    (0.018, 0.084),   # 4.67:1  ← 实测可行（E=+0.2150）
+    (0.018, 0.096),   # 5.33:1  ← 实测最优（E=+0.2544）且 TPY 131
+    (0.015, 0.075),   # 5.00:1
+    (0.015, 0.080),   # 5.33:1
+    (0.016, 0.090),   # 5.63:1
+    (0.018, 0.108),   # 6.00:1  ← 实测可行（E=+0.2468）
+    (0.020, 0.100),   # 5.00:1
+)
+
+EXIT_RATIO_LO = 2.5
+EXIT_RATIO_HI = 6.0
+
+
+def _pick_exit(idx: int) -> Tuple[float, float]:
+    """按轮转索引选取 (sl, tp)，设计赔率恒在 D-001 的 2.5:1~6:1 带内。
+
+    旧实现把 sl/tp 写死在 0.018/0.054（tp 仅 25 分位），而实测的 9 个可行点
+    全部需要 tp∈[0.084,0.132] —— 生成器不探索 tp，搜索就永远到不了可行域。
+    """
+    return _EXIT_GEOMETRY_BAND[idx % len(_EXIT_GEOMETRY_BAND)]
+
+
+# D-001 非对称出场基线 + D-003 多因子共振预设：网格只展开 factor_combo，
+# 已熔断模板（rsi_reversion/liquidity_grab）与单因子预设根除，不再进入发射路径。
+_GRID_PRESETS: List[Dict[str, Any]] = [
+    {   # 波动率相变 + 主动 Delta 脉冲 + alpha101 动量（3因子加权, 3:1 非对称）
+        "factors": [
+            {"name": "squeeze_breakout_trigger_v1", "weight": 0.40, "direction": 1, "params": {}},
+            {"name": "delta_thrust_breakout_v1", "weight": 0.35, "direction": 1, "params": {}},
+            {"name": "alpha101_012_v1", "weight": 0.25, "direction": 1, "params": {}},
+        ],
+        "method": "weighted_score", "score_threshold": 0.65,
+        "state_gate": "vol_expand", "sl": 0.018, "tp": 0.096, "trail": 0.080,
+    },
+    {   # 机构吸收 + CVD 吸收反转（2因子, 4:1 非对称）
+        "factors": [
+            {"name": "institutional_absorption_v1", "weight": 0.5, "direction": 1, "params": {}},
+            {"name": "cvd_absorption_reversal_v1", "weight": 0.5, "direction": 1, "params": {}},
+        ],
+        "method": "weighted_score", "score_threshold": 0.62,
+        "state_gate": "vol_expand", "sl": 0.015, "tp": 0.075, "trail": 0.060,
+    },
+    {   # Taker 极值脉冲 + 波动扩张动量 + ATR pinbar 拒绝（3因子投票共识）
+        "factors": [
+            {"name": "taker_climax_thrust_v1", "weight": 0.40, "direction": 1, "params": {}},
+            {"name": "vol_expansion_momentum_v1", "weight": 0.35, "direction": 1, "params": {}},
+            {"name": "atr_pinbar_reject_v1", "weight": 0.25, "direction": 1, "params": {}},
+        ],
+        "method": "voting", "score_threshold": 0.50,
+        "state_gate": "trend_up", "sl": 0.015, "tp": 0.080, "trail": 0.050,
+    },
+    {   # 流动性缺口引擎 + 挤压 CVD 突破 + alpha101_053（3因子加权, 3:1 非对称）
+        "factors": [
+            {"name": "liquidity_gap_engine_v1_v1", "weight": 0.45, "direction": 1, "params": {}},
+            {"name": "squeeze_cvd_breakout_v1", "weight": 0.30, "direction": 1, "params": {}},
+            {"name": "alpha101_053_v1", "weight": 0.25, "direction": 1, "params": {}},
+        ],
+        "method": "weighted_score", "score_threshold": 0.68,
+        "state_gate": "vol_expand", "sl": 0.018, "tp": 0.108, "trail": 0.065,
+    },
+]
+
+
+def _grid_pool() -> List[Tuple[str, str, str, Dict[str, Any]]]:
+    """单标的 BTCUSDT 网格预设池（D-003：仅 factor_combo 多因子组合）。
+
+    旧实现硬编码 rsi_reversion/liquidity_grab 等单因子预设（其中两个已被
+    template_breaker 熔断），靠 active_templates() 运行时过滤兜底——现在从
+    预设字典层面根除：网格 = 多因子组合 × 周期 × 阈值微调。"""
+    pool: List[Tuple[str, str, str, Dict[str, Any]]] = []
+    for preset in _GRID_PRESETS:
+        for tf in ("15m", "1h", "5m", "4h"):
+            for th_delta in (0.0, 0.03):
+                p = dict(preset)
+                p["score_threshold"] = round(preset["score_threshold"] + th_delta, 4)
+                pool.append(("factor_combo", "BTCUSDT", tf, p))
+    return pool
+
+
+GRID = _grid_pool()
+
+
+def _fallback_specs(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if not GRID:
+        return []
+    picks = [GRID[(state.get("generation", 1) * 13 + i * 17) % len(GRID)] for i in range(12)]
+    specs = []
+    for template, symbol, tf, extra in picks:
+        s = _normalize({"template": template, "symbol": symbol, "tf": tf,
+                        "params": dict(extra), "rationale": "穷举网格"})
+        if s and s not in specs:
+            specs.append(s)
+    return specs
+
+
+# 静态优质因子库兜底（与 strategy prompt 的常用因子库一致）：保证冷启动/
+# 隔离环境下组合包装器（插件轮换/新信号）始终有正交互补因子可用。
+_FALLBACK_FACTOR_POOL = [
+    "squeeze_breakout_trigger_v1", "delta_thrust_breakout_v1",
+    "institutional_absorption_v1", "cvd_absorption_reversal_v1",
+    "taker_climax_thrust_v1", "vol_expansion_momentum_v1",
+    "cvd_squeeze_ignition_v1", "alpha101_012_v1", "alpha101_053_v1",
+]
+
+
+# 因子类别前缀 → 中文类别名（用于 prompt 分组展示，仅影响可读性不影响判据）
+_FACTOR_CLASS_HINTS = (
+    ("cvd", "CVD能流"), ("absorb", "吸收"), ("taker", "Taker脉冲"),
+    ("delta", "Delta推力"), ("squeeze", "挤压相变"), ("vol_", "波动率"),
+    ("alpha101", "Alpha101"), ("atr", "ATR形态"), ("orderflow", "订单流"),
+    ("iceberg", "冰山"), ("funding", "资金费率"), ("regime", "状态"),
+    ("momentum", "动量"), ("reversion", "反转"), ("breakout", "突破"),
+)
+
+
+def _factor_pool_digest(per_class: int = 6) -> str:
+    """从**真实注册表**动态生成 prompt 中的可用因子清单（T3, 2026-09-12）。
+
+    为什么必须动态：旧实现硬编码 9 个因子名，而注册表实测有 855 个。
+    LLM 视野被限死在 1% 的白名单内，超出即编造（实测历史种群 4 条候选引用了
+    taker_exhaustion_climax_v1 / taker_exhaustion_snapback_v1_v1 等不存在名字，
+    直接导致 T2 回填失败）。此处注入真实全集的分组采样，让 LLM 从可选项里挑，
+    而不是从记忆里猜。
+    """
+    try:
+        import factor_combo
+        known = sorted(factor_combo.known_factor_names_cached())
+    except Exception:  # noqa: BLE001
+        known = sorted(_FALLBACK_FACTOR_POOL)
+    if not known:
+        known = sorted(_FALLBACK_FACTOR_POOL)
+
+    # 按类别归组；未匹配任何 hint 的归入"其它"
+    groups: Dict[str, List[str]] = {}
+    for nm in known:
+        cls = "其它"
+        for pref, label in _FACTOR_CLASS_HINTS:
+            if nm.startswith(pref):
+                cls = label
+                break
+        groups.setdefault(cls, []).append(nm)
+
+    # 稳定抽样（步长取样，非随机 —— 保证 prompt 可复现，便于对照实验）
+    lines = []
+    for cls in sorted(groups, key=lambda c: (-len(groups[c]), c)):
+        pool = groups[cls]
+        step = max(1, len(pool) // per_class)
+        picked = pool[::step][:per_class]
+        lines.append(f"- {cls}({len(pool)}个可选): " + ", ".join(picked))
+    lines.append(f"（全库共 {len(known)} 个真实注册因子；以上为每类采样，"
+                 f"写清单外的名字会被生成层硬门直接拒绝）")
+    return "\n".join(lines) + "\n"
+
+
+def _log_strategy_reject(unknown: List[str]) -> None:
+    """T3：把生成层因幻觉因子名而拒绝的提案记入审计台账（观测性，非门禁）。
+
+    复用 evolve._audit 的 D_EVOLUTION/audit.json 既有模式，保持审计面单一。
+    """
+    try:
+        import time as _t
+        path = D_EVOLUTION / "audit.json"
+        recs = read_json(path, [])
+        recs.append({
+            "action": "strategy_factor_reject",
+            "unknown_factors": unknown[:20],
+            "n_unknown": len(unknown),
+            "at": _t.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        write_json_atomic(path, recs[-1000:])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_CVD_CLASS_FACTORS = {
+    "cvd_absorption_reversal_v1", "cvd_squeeze_ignition_v1", "squeeze_cvd_breakout_v1",
+}
+
+
+def _cvd_non_discriminative() -> bool:
+    """检查最近教训中 CVD 分离度是否持续 ≈0（非判别因子判定）。"""
+    try:
+        lessons = read_json(D_EVOLUTION / "lessons.json", [])
+        recent_cvd = []
+        for l in lessons[-15:]:
+            text = l.get("text", "")
+            if "ΔCVD=" in text:
+                import re
+                m = re.search(r"ΔCVD=([+-]?\d+\.\d+)", text)
+                if m:
+                    recent_cvd.append(float(m.group(1)))
+        if len(recent_cvd) >= 3:
+            return all(abs(v) < 0.0005 for v in recent_cvd[-5:])
+    except Exception:
+        pass
+    return False
+
+
+def _candidate_factor_pool() -> List[str]:
+    """组合因子池：factor_eval（**选择面**）→ CEO 优先级 → [选择面为空时] 沙箱注册表 → 静态优质因子库。
+
+    ★ 2026-09-12 架构审查 P0-①：**这是 D3 的真正修复**。
+
+    旧实现把**全量注册表（848 个）无条件追加**进池，而生成器用
+    `rng.sample(pool, k)`（见 `_synthesize_factor_combos`）做的正是
+    **均匀随机抽样** ⇒ **池内排序毫无意义**，`factor_eval` 的评估结果被完全旁路
+    （实测：846 个因子均匀抽样，其中仅 5 个有评估）。
+    也就是说，"接线 factor_eval"单独做并不能修好 D3 —— 必须先让排序/筛选
+    对消费端**真正有效**。
+
+    而 `factor_eval.json` 的语义本就是**选择面**：`governance.py` 与
+    `signal_sandbox.py` 的注释均如此表述（"选择面（factor_eval.json）"），
+    `ceo_controls.max_active_factors = 25` 亦印证"活跃因子应当有上限"。
+
+    现改为：**活跃因子非空时，它就是搜索面**；注册表降级为"选择面为空"时的兜底
+    （评估未跑/全部未达标 ⇒ 绝不饿死搜索）。于是 IC 评估成为**准入闸门**，
+    而不是一份没人消费的排序表。
+
+    **探索性不受损**：本池只约束**机械采样器**；LLM 提案路径
+    （`strategy.py` 的 LLM 提案）仍可自由提名任意因子，只受 `factor_exists` /
+    熔断 / 隔离名单约束。故"质量闸门"与"探索自由"各自保留。
+    """
+    pool: List[str] = []
+    cvd_filtered = _cvd_non_discriminative()
+    selection_surface_used = False
+    try:
+        eval_f = D_EVOLUTION / "factor_eval.json"
+        if eval_f.exists():
+            eval_data = json.loads(eval_f.read_text(encoding="utf-8"))
+            f_list = eval_data.get("active_factors") if isinstance(eval_data, dict) else eval_data
+            for entry in f_list or []:
+                fn = entry.get("factor") or entry.get("name") if isinstance(entry, dict) else None
+                if fn:
+                    fn_base = str(fn).split("@")[0]
+                    if fn_base not in pool and not ceo_controls.is_paused(fn_base):
+                        pool.append(fn_base)
+            selection_surface_used = bool(pool)
+    except Exception:
+        pass
+    for f in ceo_controls.get_factor_priority():
+        if f not in pool and not ceo_controls.is_paused(f):
+            pool.append(f)
+    if not selection_surface_used:
+        # 兜底：选择面为空 → 回退全量注册表。**绝不饿死搜索**（fail-open 的边界仅此一处）。
+        try:
+            import signal_sandbox
+            for k in signal_sandbox.load_registry():
+                if k not in pool and not ceo_controls.is_paused(k):
+                    pool.append(k)
+        except Exception:
+            pass
+    for f in _FALLBACK_FACTOR_POOL:
+        if f not in pool and not ceo_controls.is_paused(f):
+            pool.append(f)
+    if cvd_filtered:
+        pool = [f for f in pool if f not in _CVD_CLASS_FACTORS]
+    # 已隔离因子（前视事故）永久排除：池构建是"能否被选中"的最后一道闸。
+    # 即便 factor_eval / factor_priority 等选择面残留旧名，也不允许再被组合出线
+    # （c1122 补漏：隔离必须同时覆盖选择面，否则被隔离因子会被重新组合进新策略——
+    #  实测 taker_exhaustion_snapback_v1_v1 曾因 factor_eval 残留而继续出线）。
+    try:
+        import signal_sandbox
+        _q = signal_sandbox.quarantined_names()
+        if _q:
+            pool = [f for f in pool if str(f).split("@")[0] not in _q]
+    except Exception:  # noqa: BLE001
+        pass
+    return pool
+
+
+def _synthesize_factor_combos(state: Dict[str, Any], max_combos: int = 8) -> List[Dict[str, Any]]:
+    """因子中台核心：从注册表与优先级因子池合成多因子组合策略。"""
+    candidate_factors = _candidate_factor_pool()
+
+    if len(candidate_factors) < 2:
+        return []
+
+
+    combos: List[Dict[str, Any]] = []
+    gen = state.get("generation", 1)
+    rng = random.Random(gen * 31 + state.get("cycle", 1))
+
+    tfs = ["1m", "5m", "15m", "1h"]
+    # c1045验证: vol_squeeze策略超额Sharpe-9.494(回撤-96%),是假突破重灾区
+    # 成功策略集中在vol_expand门控或无门控,据此调整门控权重分布
+    gates = ["vol_expand", "vol_expand", "trend_up", "trend_down", None]
+
+
+    for i in range(max_combos):
+        k_count = 2 if (i % 2 == 0 or len(candidate_factors) < 3) else 3
+        sample_factors = rng.sample(candidate_factors, k=min(k_count, len(candidate_factors)))
+        
+        if len(sample_factors) == 2:
+            weights = [0.5, 0.5] if i % 3 == 0 else [0.6, 0.4]
+        else:
+            weights = [0.4, 0.3, 0.3]
+
+        factors_spec = []
+        for idx, fname in enumerate(sample_factors):
+            direction = 1 if (idx % 2 == 0 or not fname.startswith("alpha101_004")) else -1
+            factors_spec.append({
+                "name": fname,
+                "weight": weights[idx],
+                "direction": direction,
+                "params": {},
+            })
+
+        tf = tfs[i % len(tfs)]
+        gate = gates[i % len(gates)]
+        method = "weighted_score" if i % 4 != 3 else "voting"
+        score_th = 0.65 if method == "weighted_score" else 0.5
+
+        spec = {
+
+            "template": "factor_combo",
+            "symbol": "BTCUSDT",
+            "tf": tf,
+            "params": {
+                "factors": factors_spec,
+                "method": method,
+                "score_threshold": score_th,
+                "state_gate": gate,
+                "sl": _pick_exit(i)[0],
+                "tp": _pick_exit(i)[1],
+                "trail": _pick_trail(_pick_exit(i)[0], i, _pick_exit(i)[1]),
+            },
+            "rationale": f"D-001多因子中台合成: {'+'.join(sample_factors)}|gate={gate or 'none'}|payoff=3:1",
+        }
+
+        norm_s = _normalize(spec)
+        if norm_s and norm_s not in combos:
+            combos.append(norm_s)
+        if len(combos) >= max_combos:
+            break
+
+    return combos
+
+
+def _mutate_speciated_population(state: Dict[str, Any], max_parents: int = 5) -> List[Dict[str, Any]]:
+    """分小生境亲本变异。"""
+    pop = population.load()
+    if not pop:
+        return []
+    by_niche: Dict[str, List[Dict[str, Any]]] = {}
+    for e in pop:
+        nk = params.niche_key_of(e["spec"])
+        if _spec_has_frozen(e["spec"]):
+            continue
+        by_niche.setdefault(nk, []).append(e)
+
+    parents = []
+    for nk, members in by_niche.items():
+        members.sort(key=lambda x: x.get("composite_fitness", x.get("fitness", 0.0)), reverse=True)
+        parents.append(members[0])
+
+    parents.sort(key=lambda x: x.get("composite_fitness", x.get("fitness", 0.0)), reverse=True)
+    selected_parents = parents[:max_parents]
+
+    specs = []
+    for e in selected_parents:
+        tpl = e["spec"]["template"]
+        if tpl == "factor_combo":
+            base_p = dict(e["spec"]["params"])
+            factors_list = [dict(f) for f in base_p.get("factors", [])]
+            if factors_list:
+                idx = random.randint(0, len(factors_list) - 1)
+                factors_list[idx]["weight"] = max(0.1, factors_list[idx].get("weight", 0.5) + random.choice([-0.1, 0.1]))
+                tot = sum(f["weight"] for f in factors_list)
+                for f in factors_list:
+                    f["weight"] = round(f["weight"] / tot, 4)
+            base_p["factors"] = factors_list
+            base_p["score_threshold"] = max(0.1, min(1.5, base_p.get("score_threshold", 0.5) + random.choice([-0.05, 0.05])))
+            s = _normalize({"template": "factor_combo", "symbol": "BTCUSDT",
+                            "tf": e["spec"].get("tf", "15m"), "params": base_p,
+                            "rationale": f"因子组合亲本变异@{params.niche_key_of(e['spec'])}"})
+            if s and s not in specs:
+                specs.append(s)
+        else:
+            # D-003 硬边界：非 factor_combo 亲本（历史单因子残留）不再发射
+            # 单因子变体——只允许 factor_combo 亲本进入分生境变异。
+            continue
+    return specs
+
+
+def _filter_structurally_degenerate(specs, min_co=None, cycle=None):
+    """剔除**结构性退化**的组合。与 `combo_structure` 同判据、同 MIN_CO。
+
+    退化定义（**只用定义式，不做启发式判断**）：
+
+    * **E1 零激活配重**：组合内某因子在样本内**激活 0 次**（从不产生信号）
+      ⇒ 名义多因子、实质单因子 —— 而 D-003 明确禁止单因子独立出线，
+      此类组合属**形式合规、实质违规**。
+    * **E3 / E4 且共激活 ≥ MIN_CO**：因子对**恒反向**（相互抵消，净信号趋零）
+      或**恒同向**（完全冗余，无信息增益）。
+
+    **不**据 E2（无共激活）剔除 —— "不共振"本身不等于退化，可能只是各自择时。
+
+    因子序列按 (名称, tf) 缓存，20 个候选通常只需算 ~30 个因子（约 20 秒）。
+    任何异常都按"不剔除"处理（绝不因核验失败而饿死搜索）。
+    """
+    try:
+        import combo_structure as _cs
+    except Exception:  # noqa: BLE001
+        return specs
+    # MIN_CO 的**单一真源**在 factor_eval（与选择器同一常量）；取不到才回退默认值。
+    _min_co = min_co
+    if _min_co is None:
+        try:
+            import factor_eval as _fe
+            _min_co = int(_fe.STRUCT_MIN_CO)
+        except Exception:  # noqa: BLE001
+            _min_co = 50
+    _min_co = int(_min_co)
+    _rows_cache: Dict[str, Any] = {}
+    _sig_cache: Dict[Any, Any] = {}
+
+    def _rows(tf):
+        if tf not in _rows_cache:
+            try:
+                import data as _data
+                r, _note = _data.get_bars("BTCUSDT", tf)
+                cap = getattr(_cs, "CAP_ROWS", 100_000)
+                _rows_cache[tf] = r[-cap:] if len(r) > cap else r
+            except Exception:  # noqa: BLE001
+                _rows_cache[tf] = []
+        return _rows_cache[tf]
+
+    def _series(name, tf):
+        ck = (name, tf)
+        if ck not in _sig_cache:
+            try:
+                import factor_combo as _fc
+                r = _rows(tf)
+                s = _fc.compute_factor_series(
+                    {"name": name, "weight": 1.0, "params": {}}, r,
+                    [float(x["close"]) for x in r], [float(x["high"]) for x in r],
+                    [float(x["low"]) for x in r], [float(x["volume"]) for x in r])
+                _sig_cache[ck] = s if s and len(s) == len(r) else None
+            except Exception:  # noqa: BLE001
+                _sig_cache[ck] = None
+        return _sig_cache[ck]
+
+    out, dropped = [], []
+    for s in specs or []:
+        fs = (s.get("params") or {}).get("factors") or []
+        tf = s.get("tf") or "15m"
+        if s.get("template") != "factor_combo" or len(fs) < 2:
+            out.append(s)
+            continue          # 单因子/单模板不属本过滤范围（其命运由 D-045 先验决定）
+        series, ok = [], True
+        for f in fs:
+            ser = _series(str(f.get("name") or ""), tf)
+            if ser is None:
+                ok = False
+                break
+            series.append(ser)
+        if not ok:
+            out.append(s)
+            continue          # 无法核验 ⇒ 不剔除
+        n = len(series[0])
+        act = [sum(1 for x in ser if x != 0) for ser in series]
+        tags = []
+        if any(a == 0 for a in act):
+            tags.append("E1_零激活配重")
+        for i in range(len(series)):
+            for j in range(i + 1, len(series)):
+                a, b = series[i], series[j]
+                co = same = 0
+                for t in range(n):
+                    x, y = a[t], b[t]
+                    if x != 0 and y != 0:
+                        co += 1
+                        if x == y:
+                            same += 1
+                if co >= _min_co and co > 0:
+                    ag = same / co
+                    if ag == 0.0:
+                        tags.append("E3_恒反向")
+                    elif ag == 1.0:
+                        tags.append("E4_完全冗余")
+        if tags:
+            dropped.append((s, sorted(set(tags))))
+        else:
+            out.append(s)
+
+    if dropped:
+        # ⚠️ 只在**真实轮次**（cycle 为正整数）写台账。
+        # 动机（本轮真实踩到）：我用手工/分析方式调用本函数做检验时，会把
+        # "in=10/out=7" 这类**检验行**写进同一台账，而它与真实轮次的行**无法区分** ——
+        # 我因此误判"过滤器未生效"（其实读的是部署前写的旧文件）。
+        # 故：cycle 非正整数 ⇒ 视为检验调用，不落台账（保持台账只含生产事实）。
+        if isinstance(cycle, int) and cycle > 0:
+            try:
+                import json as _json
+                from state import now_iso as _now
+                with open(D_EVOLUTION / "funnel_ledger.jsonl", "a", encoding="utf-8") as _fh:
+                    _fh.write(_json.dumps({
+                        "cycle": cycle, "stage": "strategy_struct_filter",
+                        "in": len(specs or []), "out": len(out),
+                        "dropped": len(dropped),
+                        "tags": sorted({t for _s, ts in dropped for t in ts}),
+                        "samples": [[f.get("name") for f in
+                                     ((ss.get("params") or {}).get("factors") or [])]
+                                    for ss, _ts in dropped[:3]],
+                        "min_co": _min_co, "at": _now(),
+                    }, ensure_ascii=False) + "\n")
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+def _plugin_rotation_specs(state: Dict[str, Any], cap: int = 6) -> List[Dict[str, Any]]:
+    """插件轮换通道（D-012/D-019）：已注册插件的确定性生态位轮换。
+
+    D-003 硬边界裁定：插件名绝不发射 template=插件名 的单因子独立 spec。
+    evolve 终审的豁免判定键 template=="rotation" 是跨品种横截面轮动模板
+    专用（worker 分片、CPCV/逐笔复检豁免），把插件 spec 打 rotation 标记
+    会被 worker 误路由到横截面回测——因此插件轮换一律包装为 factor_combo：
+    插件作为主因子（携带轮换参数）+ 正交互补因子。"""
+    if cap <= 0:
+        return []
+    try:
+        import signal_sandbox
+        reg = signal_sandbox.load_registry()
+    except Exception:
+        return []
+    names = [n for n in sorted(reg) if not ceo_controls.is_paused(n)]
+    if not names:
+        return []
+    pool = _candidate_factor_pool()
+    tfs = ["15m", "1h", "5m", "4h"]
+    pairs = [(n, tf) for n in names for tf in tfs]
+    gen = max(1, int(state.get("generation", 1)))
+    off = (gen * cap) % len(pairs)
+    specs = []
+    for k in range(min(cap, len(pairs))):
+        name, tf = pairs[(off + k) % len(pairs)]
+        bounds = (reg.get(name) or {}).get("params") or []
+        p = {b["name"]: b.get("default", b["low"]) for b in bounds}
+        if bounds:
+            b = bounds[(gen // 3 + k) % len(bounds)]
+            frac = (0.25, 0.5, 0.75)[gen % 3]
+            v = float(b["low"]) + frac * (float(b["high"]) - float(b["low"]))
+            p[b["name"]] = int(round(v)) if b.get("is_int") else round(v, 6)
+        # D-003 组合包装：插件主因子 + 正交互补因子
+        complements = [f for f in pool if f != name][:2]
+        if not complements:
+            continue
+        raw_w = [0.5, 0.3, 0.2][:1 + len(complements)]
+        tot = sum(raw_w) or 1.0
+        factors_spec = [{"name": name, "weight": raw_w[0] / tot, "direction": 1, "params": dict(p)}]
+        for j, cname in enumerate(complements):
+            factors_spec.append({"name": cname, "weight": raw_w[j + 1] / tot,
+                                 "direction": 1 if j % 2 == 0 else -1, "params": {}})
+        gate = ("vol_expand", "trend_up", "trend_down", None)[k % 4]
+        s = _normalize({"template": "factor_combo", "symbol": "BTCUSDT", "tf": tf,
+                        "params": {"factors": factors_spec, "method": "weighted_score",
+                                   "score_threshold": 0.65, "state_gate": gate,
+                                   "sl": _pick_exit(k)[0], "tp": _pick_exit(k)[1],
+                                   "trail": _pick_trail(_pick_exit(k)[0], k, _pick_exit(k)[1])},
+                        "rationale": f"插件轮换@注册结构再探索(D-012): {name} 组合包装(D-003)"})
+        if s and s not in specs:
+            specs.append(s)
+    return specs
+
+
+def _register_new_signals(state: Dict[str, Any], proposals: List[Dict[str, Any]],
+                          quota: int = 4, tag: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """D-012 新信号提案通道：沙箱三道门注册。
+
+    D-003 硬边界：新信号注册成功后不再发射 template=插件名 的 2 条独立
+    单因子 spec，而是作为 factor_combo 主因子（携带 defaults/variant 两组
+    参数）+ 正交互补因子包装出线；无互补因子时只注册不出线（诚实为零）。"""
+    import signal_sandbox
+    new_specs, registered, rejected = [], [], []
+    pool = _candidate_factor_pool()
+    for prop in proposals:
+        if not isinstance(prop, dict):
+            continue
+        ns = prop.get("new_signal")
+        if not isinstance(ns, dict):
+            continue
+        if len(registered) >= quota:
+            rejected.append(f"{ns.get('name', '?')}: 配额已满(每轮{quota}个)")
+            continue
+        entry, key_or_why = signal_sandbox.register(
+            str(ns.get("name", "")), str(ns.get("code", "")),
+            ns.get("params") or [],
+            meta={"market_state": ns.get("market_state", ""),
+                  "invalidation": ns.get("invalidation", ""),
+                  "rationale": ns.get("rationale", ""),
+                  "formula": ns.get("formula", ""),
+                  "factor_type": ns.get("factor_type", "continuous"),
+                  "cycle": state.get("cycle", 1)})
+        if entry is None:
+            rejected.append(f"{ns.get('name', '?')}: {key_or_why}")
+            continue
+        registered.append(key_or_why)
+        tf = ns.get("tf") if ns.get("tf") in CRYPTO_TFS else "15m"
+        defaults = {p["name"]: p.get("default", p["low"]) for p in entry["params"]}
+        variant = dict(defaults)
+        if entry["params"]:
+            p0 = entry["params"][0]
+            variant[p0["name"]] = (float(p0["low"]) + float(p0["high"])) / 2
+        complements = [f for f in pool if f != key_or_why][:2]
+        if not complements:
+            continue
+        for prm in (defaults, variant):
+            factors_spec = [{"name": key_or_why, "weight": 0.5, "direction": 1,
+                             "params": dict(prm)}]
+            for j, cname in enumerate(complements):
+                factors_spec.append({"name": cname, "weight": 0.3 if j == 0 else 0.2,
+                                     "direction": 1 if j % 2 == 0 else -1, "params": {}})
+            spec = _normalize({"template": "factor_combo", "symbol": "BTCUSDT", "tf": tf,
+                               "params": {"factors": factors_spec, "method": "weighted_score",
+                                          "score_threshold": 0.65, "state_gate": "vol_expand",
+                                          "sl": _pick_exit(len(new_specs))[0],
+                                          "tp": _pick_exit(len(new_specs))[1],
+                                          "trail": _pick_trail(_pick_exit(len(new_specs))[0],
+                                                               len(new_specs),
+                                                               _pick_exit(len(new_specs))[1])},
+                               "rationale": f"新注册因子结构: {key_or_why}"})
+            if spec and spec not in new_specs:
+                new_specs.append(spec)
+    if rejected:
+        try:
+            lessons = read_json(D_EVOLUTION / "lessons.json", [])
+            for r in rejected[:2]:
+                prefix = f"({tag})" if tag else ""
+                lessons.append({"text": f"c{state.get('cycle', 1)} 新信号被拒{prefix}: {r[:180]}"})
+            write_json_atomic(D_EVOLUTION / "lessons.json", lessons[-KEEP_LESSONS:])
+        except Exception:
+            pass
+    return new_specs, registered, rejected
+
+
+def _structure_reject_digest(state: Dict[str, Any], top: int = 8) -> str:
+    """P6：把模板族被拒台账硬注入 strategy prompt。"""
+    st = state.get("structure_reject") or {}
+    rows = []
+    for fam, v in st.items():
+        n = int(v.get("count", v)) if isinstance(v, dict) else int(v)
+        last = v.get("last_why", "") if isinstance(v, dict) else ""
+        rows.append((n, fam, str(last)[:80]))
+    rows.sort(key=lambda x: -x[0])
+    if not rows:
+        return ""
+    return "\n".join(
+        f"{fam} ×{n}" + (f" ({last})" if last else "")
+        for n, fam, last in rows[:top]
+    )
+
+
+def _audit_directives_digest() -> str:
+    """P7：审计层（CEO）的硬指令回流 strategy。"""
+    try:
+        recs = read_json(D_EVOLUTION / "audit_directives.json", [])
+        if not recs:
+            return ""
+        lines = []
+        for r in recs[-5:]:
+            cyc = r.get("cycle", "?")
+            for x in (r.get("recommendations") or [])[:3]:
+                lines.append(f"[c{cyc}] {str(x)[:200]}")
+        return "\n".join(lines) if lines else "（暂无审计层指令）"
+    except Exception:
+        return ""
+
+
+def _prev_state_edge_digest(state: Dict[str, Any]) -> str:
+    """P4：读取上一轮 analyze 沉淀的 state_edge 汇总。"""
+    try:
+        prev = read_json(D_EVOLUTION / f"c{max(1, state.get('cycle', 1) - 1):03d}-analysis.json", {})
+        seb = prev.get("_state_edge_summary")
+        if not seb:
+            return ""
+        lines = []
+        for k, v in seb.items():
+            if isinstance(v, dict) and v.get("trades"):
+                lines.append(
+                    f"{k}: n={v['trades']} 胜率{v.get('win_rate', 0):.0%} "
+                    f"PF={v.get('profit_factor', 0):.2f} 平均单笔={v.get('avg_trade', 0):.4f}"
+                )
+            else:
+                lines.append(f"{k}: n=0")
+        return "\n".join(lines) if lines else "（暂无上轮 state_edge 汇总）"
+    except Exception:
+        return ""
+
+
+def _factor_metadata_digest(top: int = 15) -> str:
+    """提取因子资产库与评价元数据摘要，硬注入生成 prompt。
+
+    ★ 2026-09-12 修复（闭环断裂）：本函数原用
+        `for p in list(D_KNOWLEDGE_ENTRIES.glob("*.json"))[-top:]`
+    —— **未排序**，取的是**文件系统顺序**的末 15 条；并把每条都渲染成
+        `- [因子] {name}({family}): 公式={formula} | 状态={mstate}`
+    而 `struct-*`（组合结构失效）条目**不是因子**：它们没有 `factor_meta.formula`，
+    内容是 `evidence={tag, tag_meaning, tf, factors, activations, pairs}`。
+    后果有两层：
+      (a) 410 条中被抽到的概率极低（未排序 ⇒ 无确定性保证）；
+      (b) 即便抽到，也只会渲染成 `- [因子] struct-xxxx(组合结构失效): 公式= | 状态=`
+          —— **有因果价值的知识被压成一行空话**。
+    ⇒ 董事会明确要求"组合之后失败的原因要沉淀成知识"，而知识**写了却用不上**，
+      沉淀→回灌→行为改变的闭环在此断裂。
+
+    本版：① 因子条与结构失效条**分列专段**，各自按确定性顺序取；
+          ② 结构失效条按其真实字段（tag / tag_meaning / 因子 / 激活数）渲染。
+    """
+    lines = []
+    if D_KNOWLEDGE_ENTRIES.exists():
+        # ① 因子类条目：显式排除 struct-*（它们由下面的专段处理），按 mtime 取最近
+        cand = [p for p in D_KNOWLEDGE_ENTRIES.glob("*.json")
+                if not p.name.startswith("struct-")]
+        try:
+            cand.sort(key=lambda q: q.stat().st_mtime, reverse=True)
+        except Exception:  # noqa: BLE001
+            cand = sorted(cand)
+        for p in cand[:top]:
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                name = data.get("name", "")
+                family = data.get("family", "")
+                fmeta = data.get("factor_meta", {})
+                formula = fmeta.get("formula") or data.get("idea", "")
+                mstate = str(data.get("market_state", ""))[:30]
+                lines.append(f"- [因子] {name}({family}): 公式={formula[:60]} | 状态={mstate}")
+            except Exception:
+                pass
+
+        # ② ★ 结构失效知识专段：这是"为什么 A+B 还行、+C 反而变差"的直接答案，
+        #    必须进 prompt，否则系统只会重复犯同一个组合错误。
+        try:
+            sfiles = sorted(D_KNOWLEDGE_ENTRIES.glob("struct-*.json"),
+                            key=lambda q: q.stat().st_mtime, reverse=True)[:8]
+        except Exception:  # noqa: BLE001
+            sfiles = sorted(D_KNOWLEDGE_ENTRIES.glob("struct-*.json"))[:8]
+        slines = []
+        for p in sfiles:
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                ev = d.get("evidence") or {}
+                fs = ev.get("factors") or []
+                if not fs:
+                    continue
+                slines.append("- [结构失效] %s @%s：%s（%s）" % (
+                    "+".join(str(x) for x in fs), ev.get("tf") or "?",
+                    ev.get("tag") or "?", ev.get("tag_meaning") or ""))
+            except Exception:
+                pass
+        if slines:
+            lines.append("")
+            lines.append("【已知组合结构失效（这些因子组合同触发时相互抵消或无信息增益，不要再提）】")
+            lines.extend(slines)
+    eval_file = D_EVOLUTION / "factor_eval.json"
+    if eval_file.exists():
+        try:
+            eval_data = json.loads(eval_file.read_text(encoding="utf-8"))
+            if isinstance(eval_data, list):
+                for ev in eval_data[:8]:
+                    fname = ev.get("factor")
+                    ic = ev.get("ic", 0.0)
+                    rank_ic = ev.get("rank_ic", 0.0)
+                    state_ic = ev.get("state_ic", {})
+                    lines.append(f"- [评价] {fname}: IC={ic:.3f}, Rank_IC={rank_ic:.3f}, State_IC={state_ic}")
+        except Exception:
+            pass
+    # ⚠️ 不能用 `lines[:top]`：因子条数已由上面的 `cand[:top]` 限死，
+    # 而此处再切一次会把**追加在因子段之后的结构失效专段整段截掉**
+    # （2026-09-12 实测：因子段恰好占满 top=15 行，结构段永远落在 15 行之外）。
+    # 这是"插入的代码被既有截断静默丢弃"的典型 —— 必须显式验证最终产物，而非只验证代码在位。
+    return "\n".join(lines) if lines else "（暂无因子评价元数据，冷启动推进）"
+
+
+def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
+    active_tpls = template_breaker.active_templates()
+    template_line = "可用内置模板: " + (", ".join(active_tpls) if active_tpls else "无（走 factor_combo 组合策略与插件）")
+    reject_digest = _structure_reject_digest(state)
+    audit_digest = _audit_directives_digest()
+    se_digest = _prev_state_edge_digest(state)
+    ceo_paused = ceo_controls.paused_digest()
+    ceo_notes = ceo_controls.notes_digest()
+    factor_meta_summary = _factor_metadata_digest(top=12)
+    # T3（2026-09-12）：prompt 注入**真实注册因子清单**而非硬编码 9 名。
+    # 实测注册表 855 个因子，旧 prompt 只列 9 个 —— LLM 视野被限死后开始编造
+    # （历史种群 4 条候选引用不存在的因子名，直接导致 T2 回填失败）。
+    factor_pool_digest = _factor_pool_digest()
+    # 知识条目里已评价过的因子：提醒优先复用（原先 `_factor_metadata_digest`
+    # 的结果被计算却从未注入 prompt，属死代码，此处接上）。
+    factor_meta_summary_note = (
+        "\n【已评价因子（优先复用）】:\n" + factor_meta_summary + "\n"
+    ) if factor_meta_summary else ""
+    distilled_rules = ""
+    try:
+        import council_distill
+        distilled_rules = council_distill.format_rules_for_strategy_prompt()
+    except Exception:
+        pass
+
+    cvd_warn = ""
+    if _cvd_non_discriminative():
+        cvd_warn = (
+            "⚠️【CVD因子已失效】近期15轮诊断ΔCVD≈0，CVD入场值对胜负无判别力，"
+            "严禁将 cvd_absorption_reversal_v1 / cvd_squeeze_ignition_v1 / squeeze_cvd_breakout_v1 "
+            "作为主因子（weight>0.3），可作辅助成分但权重≤0.2。\n\n"
+        )
+
+    prompt = (
+        "你是量化多因子组合策略架构师。你的唯一使命：为 **BTCUSDT 永续合约** 构建 **D-001 极致高盈亏比非对称日内敏捷波段策略 (factor_combo)**。\n\n"
+        f"{distilled_rules}\n\n"
+        f"{cvd_warn}"
+        # 2026-09-13 审计 P0-4 修复：治理 digest 此前计算后从未注入 prompt（死变量），
+        # 生成端对"该组合族已被拒 N 次"零感知 → 机械重复。五段非空才渲染。
+        + (f"【⛔ 结构拒绝台账（以下组合族近期被终审反复拒绝，禁止再提同族或仅调参数的变体，必须换因子/换结构）】\n{reject_digest}\n\n" if reject_digest else "")
+        + (f"【📋 审计层指令（每日审计 CEO 下达的方向，优先落实）】\n{audit_digest}\n\n" if audit_digest else "")
+        + (f"【📉 上轮 state_edge 复盘备忘】\n{se_digest}\n\n" if se_digest else "")
+        + (f"【🚫 CEO 暂停名单（以下因子/模板已暂停，禁止出现在提案中）】\n{ceo_paused}\n\n" if ceo_paused else "")
+        + (f"【📝 CEO 备注】\n{ceo_notes}\n\n" if ceo_notes else "")
+        + "【核心宪法原则（D-001 / D-026 / D-028）】:\n"
+        "1. **单标的与周期**：唯一标的 **BTCUSDT**，周期开放 **1m / 5m / 15m / 1h** 日内敏捷周期；\n"
+        "2. **非对称大赔率（必须执行，2026-09-12 实测校准）**：**以赔率带为准** —— 设计赔率 `tp/sl` 必须落在 **2.5:1 ~ 6:1**（D-001）。SL 取 1.5%~2.0%，TP = SL × 赔率，即 **约 5.5%~12%**。实测：沿用旧硬编码 tp=0.054 时，45 组几何里三元门 **0 组通过**；tp∈[0.084,0.132] 时 **9 组同时满足** TPY≥120 ∧ E≥+0.20R ∧ 赔率≥2.0（最优 sl=0.018 / tp=0.096 / trail=0.080 → E=+0.254、赔率 3.90、TPY 131）。坚决严禁微小止盈！\n"
+        "3. **移动止损防陷阱铁律 (D-028, 2026-09-12 根因修复)**：坚决严禁微小追踪止损！实测 trail=1.8%（恰等于 sl，旧规则的最小合法值）在 5 年样本触发 2763 次、占全部出场 72%，把平均盈利从 7.46% 砍到 2.60%，赔率被压到 1.58 —— 而终审赔率地板是 2.0，必杀。真正机理是 **trail 与 tp 的关系**：trail/tp 越低，止盈越被移动止损抢跑（实测命中比 (trail=0.018,tp=0.054) 为 12:1，而 trail=0.05 时为 0.3:1）。**trail 必须 >= max(0.030, sl, 0.55×tp)**，合意区间为 tp 的 0.6~1.5 倍（约 3.5%~8%）；trail == sl 等价于'回吐即离场'，移动止损与初始止损重合就失去了'让利润奔跑'的意义，属自废武功。\n"
+        "4. **多因子共振相变**：单因子不可作为独立策略！必须由 2~3 个正交因子组合（状态门控 + Taker能流脉冲 + 动量突破）。\n\n"
+
+
+        "【可用底层因子库（**只能**从以下真实注册因子中选择，写清单外的名字会被生成层硬门直接拒绝）】:\n"
+        f"{factor_pool_digest}"
+        f"{factor_meta_summary_note}"
+        "- 适用状态门控 (state_gate): vol_expand (推荐), trend_up, trend_down, 无门控(默认); vol_squeeze已被验证为假突破重灾区,禁用\n"
+        "- 阈值纪律：score_threshold 必须在 0.60~0.75 之间（防过度交易磨损，确保2~3个因子共振才开仓）\n\n"
+        "【输出格式（严格 JSON 数组，只输出 3~6 个 factor_combo 提案）】:\n"
+        "[\n"
+        "  {\n"
+        "    \"template\": \"factor_combo\",\n"
+        "    \"symbol\": \"BTCUSDT\",\n"
+        "    \"tf\": \"15m\",\n"
+        "    \"params\": {\n"
+        "      \"factors\": [\n"
+        "        {\"name\": \"squeeze_breakout_trigger_v1\", \"weight\": 0.40, \"direction\": 1, \"params\": {}},\n"
+        "        {\"name\": \"delta_thrust_breakout_v1\", \"weight\": 0.35, \"direction\": 1, \"params\": {}},\n"
+        "        {\"name\": \"alpha101_012_v1\", \"weight\": 0.25, \"direction\": 1, \"params\": {}}\n"
+        "      ],\n"
+        "      \"method\": \"weighted_score\",\n"
+        "      \"score_threshold\": 0.65,\n"
+        "      \"state_gate\": \"vol_expand\",\n"
+        "      \"sl\": 0.018,\n"
+        "      \"tp\": 0.096,\n"
+        "      \"trail\": 0.080\n"
+        "    },\n"
+        "    \"rationale\": \"D-001波动率挤压相变+主动Delta脉冲，3:1非对称高盈亏比日内波段\"\n"
+        "  }\n"
+        "]"
+
+    )
+
+
+    specs: List[Dict[str, Any]] = []
+    source = "llm"
+    out: Optional[List[Dict[str, Any]]] = None
+
+    # 4-Worker 敏捷量化流水线通道（Max 套餐全面赋能前置质检与专业分工）
+    if getattr(config, "WORKER_PIPELINE_ENABLED", True):
+        try:
+            import worker_pipeline
+            pipeline_props = worker_pipeline.run_worker_pipeline(state, distilled_rules=distilled_rules)
+            if pipeline_props and isinstance(pipeline_props, list):
+                out = pipeline_props
+                source = "4_worker_pipeline"
+        except Exception as e_wp:
+            log.warning("Worker pipeline execution failed, falling back to legacy LLM: %s", e_wp)
+
+    if out is None:
+        try:
+            raw = llm.chat([{"role": "user", "content": prompt}], max_tokens=4000)
+            out = _parse_proposal_array(raw)
+            if out is None:
+                raise ValueError("proposal array parse failed")
+        except Exception:
+            source = "fallback"
+
+    # LLM 常规提案规范化
+    for prop in (out if isinstance(out, list) else []):
+        s = _normalize(prop)
+        if s and s not in specs:
+            specs.append(s)
+
+    # ⓪ 董事会/用户临时指定专项任务
+    user_task_file = getattr(config, "D_STRATEGIES", D_STRATEGIES) / "user_tasks.json"
+    ns_user_props = []
+    user_specs_to_add = []
+    if user_task_file.exists():
+        try:
+            with open(user_task_file, encoding="utf-8") as f:
+                user_specs = json.load(f)
+            if isinstance(user_specs, list):
+                for prop in user_specs:
+                    if isinstance(prop, dict) and prop.get("new_signal"):
+                        ns_user_props.append(prop)
+                        continue
+                    if isinstance(prop, dict) and prop.get("directive") == "pause_param_search":
+                        days = float(prop.get("days", 7))
+                        state["search_pause_until_ts"] = time.time() + days * 86400.0
+                        continue
+                    s = _normalize(prop)
+                    if s and s not in user_specs_to_add:
+                        user_specs_to_add.append(s)
+            user_task_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    param_paused = time.time() < float(state.get("search_pause_until_ts", 0) or 0)
+    state["param_search_paused"] = bool(param_paused)
+
+    # 1. 因子中台合成通道：生成优质 factor_combo 组合策略
+    combos = []
+    if not param_paused:
+        combos = _synthesize_factor_combos(state, max_combos=8)
+        for s in combos:
+            if s not in specs:
+                specs.insert(0, s)
+
+    # 2. 新信号提案沙箱通道
+    ns_specs, ns_reg, ns_rej = _register_new_signals(state, out if isinstance(out, list) else [])
+    nsu_specs = []
+    if ns_user_props:
+        nsu_specs, nsu_reg, nsu_rej = _register_new_signals(state, ns_user_props, quota=3, tag="用户指定")
+        ns_reg += nsu_reg
+        ns_rej += nsu_rej
+        for s in nsu_specs:
+            if s not in specs:
+                specs.insert(0, s)
+    for s in ns_specs:
+        if s not in specs:
+            specs.append(s)
+
+    # 插入用户指定任务置顶
+    for s in reversed(user_specs_to_add):
+        if s not in specs:
+            specs.insert(0, s)
+        else:
+            specs.remove(s)
+            specs.insert(0, s)
+
+    # 3. 插件轮换通道
+    rot_specs = _plugin_rotation_specs(state, cap=4)
+    for s in rot_specs:
+        if s not in specs:
+            specs.append(s)
+
+    # 4. 生态位变异
+    mut = []
+    if not param_paused:
+        mut = _mutate_speciated_population(state, max_parents=4)
+        for s in mut:
+            if s not in specs:
+                specs.append(s)
+
+    # 5. 网格兜底
+    if len(specs) < 6:
+        for s in _fallback_specs(state):
+            if s not in specs:
+                specs.append(s)
+        source = source + "+grid" if source == "llm" else "grid"
+
+    # 语义去重
+    _seen, _uniq = set(), []
+    for s in specs:
+        k = spec_key(s)
+        if k not in _seen:
+            _seen.add(k)
+            _uniq.append(s)
+
+    # ── 结构合规过滤（2026-09-12，见 ARCHITECTURE_REVIEW §18）──────────────────
+    # 动机（生产实测）：活跃因子池**只约束机械采样器**；LLM 提案路径可提名任意因子。
+    #   种群 10 个组合中 **9 个含池外因子**，且 **9/9 存在结构失效**
+    #   （E4 完全冗余×6 / E3 恒反向×3 / E1 零激活×1）。
+    # ⇒ 选择面被绕过 ⇒ 结构退化组合照常进入回测管道，最后只能由 D-045 的结构先验
+    #   **事后折减**（credibility 0.35）——**在下游替上游的漏洞买单**。
+    #
+    # 本过滤把「结构合规」从"事后折减"**前移为入口拦截**，直接落实董事会
+    # 「不能为了出线而组合」：结构性退化的组合不进回测，既省算力又让失败可见。
+    #
+    # ⚠️ 只拦**结构**、不拦**质量**：IC / TPY / E / 赔率等质量门禁一律不在此施加。
+    #    探索自由在质量维度上完整保留（LLM 仍可自由提名任意新因子）。
+    _before = len(_uniq)
+    _uniq = _filter_structurally_degenerate(_uniq, cycle=state.get("cycle", 1))
+    if _before != len(_uniq):
+        log.info("结构合规过滤：%d → %d 个候选（剔除结构性退化组合，见 funnel 日志）",
+                 _before, len(_uniq))
+    specs = _uniq[:20]
+
+    path = getattr(config, "D_STRATEGIES", D_STRATEGIES) / f"c{state.get('cycle', 1):03d}.json"
+    write_json_atomic(path, specs)
+
+    return {
+        "node": "strategy",
+        "next": "backtest",
+        "digest": f"生成{len(specs)}个策略({source},变异{len(mut)},组合{len(combos)},温室0,新信号{len(ns_reg)}个/拒{len(ns_rej)},插件轮换{len(rot_specs)}) → {path.name}: " +
+                  "; ".join(f"{s['template']}@{s['symbol']}@{s['tf']}" for s in specs[:6]),
+    }

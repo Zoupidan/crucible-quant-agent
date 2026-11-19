@@ -1,0 +1,54 @@
+"""全局 token 消耗统计：从服务启用起累积，跨进程重启持久化。
+
+统计源：
+- ocserver（serve 主通道）：assistant message 的 tokens 字段（input/output/reasoning/cache）
+- llm 直连（zen/v1 兜底）：响应 usage 字段
+- ocexec（CLI 兜底）：无 token 明细，只记调用次数（unknown_calls）
+
+线程安全 + 原子写盘。文件：state/token_usage.json
+"""
+import threading
+import time
+
+from config import D_STATE
+from state import read_json, write_json_atomic
+
+FILE = D_STATE / "token_usage.json"
+_lock = threading.Lock()
+
+def _default():
+    return {"since": None, "calls": 0, "unknown_calls": 0,
+            "input": 0, "output": 0, "reasoning": 0,
+            "cache_read": 0, "cache_write": 0,
+            "by_model": {}}
+
+def load():
+    d = read_json(FILE, _default())
+    d.setdefault("by_model", {})
+    return d
+
+def add(calls=1, input_t=0, output_t=0, reasoning=0,
+        cache_read=0, cache_write=0, model=None, known=True):
+    with _lock:
+        d = load()
+        if not d.get("since"):
+            d["since"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        d["calls"] += calls
+        if not known:
+            d["unknown_calls"] += calls
+        d["input"] += input_t
+        d["output"] += output_t
+        d["reasoning"] += reasoning
+        d["cache_read"] += cache_read
+        d["cache_write"] += cache_write
+        if model:
+            m = d["by_model"].setdefault(model, {"calls": 0, "input": 0, "output": 0})
+            m["calls"] += 1
+            m["input"] += input_t
+            m["output"] += output_t
+        write_json_atomic(FILE, d)
+
+def summary():
+    d = load()
+    d["total_tokens"] = d["input"] + d["output"] + d["reasoning"]
+    return d

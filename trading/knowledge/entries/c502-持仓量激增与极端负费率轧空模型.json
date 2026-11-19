@@ -1,0 +1,80 @@
+{
+  "name": "持仓量激增与极端负费率轧空模型",
+  "family": "衍生品特征/持仓与费率",
+  "idea": "基于永续合约微观持仓结构与资金费率机制：当标的价格处于筑底盘整或关键低位时，未平仓合约量（Open Interest, OI）出现陡峭异常堆积，同时资金费率陷入极端负值区（如 8h 费率 < -0.05%，年化贴水 > -50%），反映空头杠杆头寸极度过度拥挤（Crowded Short Trade）。此时市场结构极度脆弱，微小的向上微观价格异动即可触发高杠杆空头的止损买单与连环强平，引发自强化的剧烈轧空爆发（Short Squeeze）。策略在微观结构确认止跌后以极窄箱体止损切入做多，享受空头止损踩踏带来的爆发性推升。",
+  "market_state": "长期阴跌后的盘整筑底期、横盘箱体底部，或高拥挤度做空情绪爆发的加密衍生品市场",
+  "invalidation": "标的发生实质性现货结构崩塌与代币抛售（现货无溢价且持续大单砸盘，负费率代表真实对冲而非投机过热）；资金费率在价格未启动前平稳修复至中性",
+  "params": [
+    {
+      "name": "oi_surge_pct",
+      "default": 0.15,
+      "low": 0.05,
+      "high": 0.5,
+      "desc": "窗口期内持仓量 OI 激增百分比阈值"
+    },
+    {
+      "name": "funding_threshold",
+      "default": -0.0005,
+      "low": -0.002,
+      "high": -0.0001,
+      "desc": "极端负资金费率触发阈值（每期费率）"
+    },
+    {
+      "name": "oi_window",
+      "default": 24,
+      "low": 6,
+      "high": 72,
+      "desc": "持仓量堆积评估回看窗口（K线根数）"
+    },
+    {
+      "name": "squeeze_confirm_roc",
+      "default": 0.015,
+      "low": 0.005,
+      "high": 0.05,
+      "desc": "轧空启动的短周期价格上冲动量阈值"
+    },
+    {
+      "name": "sl_range_pct",
+      "default": 0.02,
+      "low": 0.008,
+      "high": 0.06,
+      "desc": "箱体底部外侧结构止损比例"
+    }
+  ],
+  "markets": [
+    "crypto"
+  ],
+  "topic": "衍生品微观结构：OI 持仓量激增、深度负费率拥挤度与短周期轧空脉冲模型",
+  "cycle": 502,
+  "source": "research",
+  "at": "2026-08-27T17:30:00+08:00",
+  "factor_meta": {
+    "asset_type": "factor_card",
+    "factor_type": "discrete",
+    "formula": "funding_rate > thr && delta_OI > OI_thr",
+    "signal_ref": "funding_rate_extreme_reversal_v1",
+    "data_dependency": [
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume",
+      "funding_rate",
+      "open_interest"
+    ],
+    "suitable_timeframes": [
+      "5m",
+      "15m",
+      "1h",
+      "4h"
+    ],
+    "status": "active",
+    "direction_prior": 0,
+    "eval_profile": {
+      "ic_mean": null,
+      "rank_ic": null,
+      "turnover": null,
+      "quantile_spread": null
+    }
+  }
+}

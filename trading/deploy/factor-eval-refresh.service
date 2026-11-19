@@ -1,0 +1,26 @@
+[Unit]
+Description=HK Trading Agent - refresh factor_eval.json (IC/IR ranked active-factor surface)
+Documentation=file:///home/ubuntu/trading/docs/ARCHITECTURE_REVIEW_2026-09-12.md
+# 为什么必须是**独立服务**而不是在主循环里跑：
+#  · 全量评估 849 个因子在 100k bar 上实测约 30+ 分钟（单进程）；
+#  · 主服务 MemoryMax=1200M 且回测阶段峰值已达 1000MB，余量仅约 200MB；
+#  · 故评估必须离开主服务的内存与时间预算（同 worker.py 的进程隔离思路）。
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/trading
+Environment=TRADING_HOME=/home/ubuntu/trading
+EnvironmentFile=-/home/ubuntu/trading/agent.env
+Environment=PYTHONPATH=/home/ubuntu/trading/agent:/home/ubuntu/trading/agent/nodes
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/agent/factor_eval.py --tf 15m --bars 100000 --write --verbose
+
+# 评估失败不得让 unit 进 failed 状态干扰运维判断（真正的信号在日志里）
+SuccessExitStatus=0 1
+Nice=15
+CPUSchedulingPolicy=batch
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/trading/evolution /tmp

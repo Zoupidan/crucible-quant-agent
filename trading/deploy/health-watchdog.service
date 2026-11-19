@@ -1,0 +1,32 @@
+[Unit]
+Description=HK Trading Agent - external health watchdog (F-F remediation + D134 process watchdog)
+Documentation=file:///home/ubuntu/trading/docs/FOUNDATION_AUDIT_2026-09-12.md
+# ⚠️ 刻意【不】写 Wants=/BindsTo=/PartOf= trading-agent.service。
+# 看门狗的价值恰恰在于主进程死掉/卡死/语义停摆时仍能报警 ——
+# 与主服务做生命周期绑定会让它在最需要它的时候一起停。
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/trading
+Environment=TRADING_HOME=/home/ubuntu/trading
+EnvironmentFile=-/home/ubuntu/trading/agent.env
+# D134：--apply 命中 C0/C4 且满足 pause/armed/关机/冷却/风暴门禁时才重启。
+# 默认仍不 notify（--notify 仅人工排障）。armed 缺失时零动作（WSL 重启不复活服务）。
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/scripts/health_watchdog.py --apply
+
+# 退出码语义：0=健康 1=有告警 2=自身读不到状态 10=已执行动作。
+# 四种都不应被 systemd 记为 unit 失败（看门狗"发现问题/已动作"不是它自己出错）；
+# ⚠️ 10 必须被接受，且不得把它洗成 0（否则"动作发生了"不可审计）。
+SuccessExitStatus=0 1 2 10
+
+# ── D134 硬化两处（否则 --apply 跑不通）──
+# 原 NoNewPrivileges=true 禁止提权 ⇒ sudo 被拦；原 ReadWritePaths 只有 state ⇒ 写不了 evolution。
+# 现放开提权（sudoers 仅授权 `systemctl restart trading-agent`）与 evolution 可写。
+NoNewPrivileges=false
+PrivateTmp=false
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/trading/state /home/ubuntu/trading/evolution /tmp
+Nice=10

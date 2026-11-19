@@ -1,0 +1,17 @@
+[Unit]
+Description=Daily refresh of the active-factor selection surface (factor_eval.json)
+Documentation=file:///home/ubuntu/trading/docs/ARCHITECTURE_REVIEW_2026-09-12.md
+# 频率选择的依据：IC/IR 是**慢变量**，日频足够；
+# 而评估本身耗时约 30 分钟、占用内存可观，故不宜更频。
+# 该文件是搜索面的准入闸门（见 strategy._candidate_factor_pool），
+# 过期即意味着搜索面失真 —— 但一天一次远优于现状（永不刷新，停在 2026-09-02）。
+
+[Timer]
+OnBootSec=15min
+OnCalendar=*-*-* 04:20:00
+Persistent=true
+AccuracySec=5min
+Unit=factor-eval-refresh.service
+
+[Install]
+WantedBy=timers.target

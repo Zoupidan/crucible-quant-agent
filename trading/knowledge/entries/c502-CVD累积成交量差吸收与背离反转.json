@@ -1,0 +1,79 @@
+{
+  "name": "CVD累积成交量差吸收与背离反转",
+  "family": "订单流/微观结构",
+  "idea": "基于加密永续合约订单流微观结构：以 Taker 主动买卖量之差构建累积成交量差（CVD = Sum(Taker_Buy_Vol - Taker_Sell_Vol)）。当价格在关键阻力/支撑位创出极值，但 CVD 出现显著反向背离，或单根 Bar 出现极端主动买卖量而价格位移极小（Price-Delta Dislocation）时，表明激进市价单被大额被动限价挂单全额吸收（Passive Limit Absorption）。在支撑位空头耗竭、阻力位多头衰竭后，稀薄的反向订单簿将催生极高赔率的弹性反转。本模型与系统 D-015 七参数主动买卖流接口（taker_delta / cvd_norm）天然同构，以极窄结构止损博取非对称均值回归或波段反转。",
+  "market_state": "高流动性主流永续合约（BTC/ETH/SOL）在区间边缘、关键水平位或波段末期的吸收滞胀阶段；震荡箱体边界或趋势衰竭点",
+  "invalidation": "市场进入机构级单边强动量突破（Aggressive Momentum Regime），主动市价流以极高密度直接击穿被动深度挂单簿且 CVD 与价格同向加速；或低流动性山寨标的现货与合约基差剧烈脱节导致 Taker 数据噪声失真",
+  "params": [
+    {
+      "name": "cvd_window",
+      "default": 24,
+      "low": 6,
+      "high": 96,
+      "desc": "CVD 滚动计算与背离检测窗口（K线根数）"
+    },
+    {
+      "name": "div_threshold",
+      "default": 0.35,
+      "low": 0.15,
+      "high": 0.8,
+      "desc": "量价背离强度归一化阈值（归一化 CVD 偏离度）"
+    },
+    {
+      "name": "absorption_ratio",
+      "default": 2.0,
+      "low": 1.2,
+      "high": 5.0,
+      "desc": "被动吸收比率（单根 Bar 主动净量与价格位移的比值倍数）"
+    },
+    {
+      "name": "confirm_bars",
+      "default": 2,
+      "low": 1,
+      "high": 5,
+      "desc": "反转确认与极值收盘守位 K 线根数"
+    },
+    {
+      "name": "sl_atr_mult",
+      "default": 1.2,
+      "low": 0.6,
+      "high": 2.5,
+      "desc": "吸收边界外侧初始结构止损 ATR 倍数"
+    }
+  ],
+  "markets": [
+    "crypto"
+  ],
+  "topic": "订单流微观结构：CVD 累积成交量差吸收判定与非对称背离反转模型",
+  "cycle": 502,
+  "source": "research",
+  "at": "2026-08-27T17:30:00+08:00",
+  "factor_meta": {
+    "asset_type": "factor_card",
+    "factor_type": "discrete",
+    "formula": "ts_sum(taker_delta, w) / ts_sum(volume, w)",
+    "signal_ref": "cvd_divergence_reversal_v1",
+    "data_dependency": [
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume",
+      "taker_buy"
+    ],
+    "suitable_timeframes": [
+      "5m",
+      "15m",
+      "1h",
+      "4h"
+    ],
+    "status": "active",
+    "direction_prior": -1,
+    "eval_profile": {
+      "ic_mean": null,
+      "rank_ic": null,
+      "turnover": null,
+      "quantile_spread": null
+    }
+  }
+}

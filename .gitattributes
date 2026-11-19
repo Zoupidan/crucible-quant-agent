@@ -1,0 +1,58 @@
+# ── 镜像字节一致性（2026-09-18）─────────────────────────────────────────
+# trading/ 是生产机 /home/ubuntu/trading 的镜像，对账契约是「逐字节一致」
+# （对账方式：sed 规范化后比对 sha1）。
+#
+# 本机 core.autocrlf=true：git 在 checkout 时会把 LF 改写为 CRLF，
+# 于是「下次 git 触碰」就会让镜像文件哈希与生产不符 —— 镜像的字节契约静默失效。
+# 实测证据：git add 时逐文件告警 "LF will be replaced by CRLF the next time Git touches it"。
+#
+# 处置：对镜像树关闭行尾转换。
+#
+# ⚠ 2026-09-18 实测更正（`git ls-files --eol trading/` 全量统计）：
+#   上面"当前工作区已是 LF"只对 1994 个文件成立，**不是全部**：
+#     i/lf   w/lf    1994
+#     i/crlf w/crlf    60   <- 索引与工作区**同为 CRLF**
+#     i/lf   w/crlf     2   <- knowledge/factor_library.md、library.md（另见台账）
+#     i/none w/none     1
+#   那 60 个含 config.py / llm.py / ocexec.py / ocserver.py / ceo_controls.py /
+#   state.py / params.py / trials_ledger.py 等**禁区文件**。且生产侧 config.py 的
+#   sha1 已实测与本地逐字节一致（f48e41f3c5f9f1c538cf6bbf56a72155b18a601d）
+#   ⇒ **CRLF 本身就是镜像契约的一部分**。任何"统一行尾 / 格式化"操作都会
+#   一次性制造 60 文件漂移，且因为 `-text` 不转换而**不会报任何错**。
+trading/** -text
+
+# ── 交接区文档与工具同样禁止行尾转换（2026-09-18 追加）─────────────────
+# 依据：core.autocrlf=true 会在每次 git 触碰时把 LF 静默改写为 CRLF。
+# 实测后果：trading/knowledge/*.md 长期呈现整文件"脏"
+# （factor_library.md 15742+/15779-、library.md 881+/881-），而内容其实一字未变 ——
+# 纯属行尾翻转。这类噪声会淹没真实改动，也使"每步提交"的 diff 失去可读性。
+# docs/ 与 scripts/ 要反复被编辑、且要与仓库对账逐字节比对，故一并钉死行尾。
+docs/** -text
+scripts/** -text
+
+# ── 备份目录同样禁止行尾转换（2026-09-18 追加）─────────────────────────
+# 依据：U2 备份落库时 git add 告警 "LF will be replaced by CRLF the next time
+# Git touches it" —— backups/** 不匹配 trading/** 规则，.gitattributes 覆盖不到，
+# core.autocrlf=true 把 5 个 LF 备份文件**在入库时静默转成 CRLF**，备份即失真
+# （磁盘 LF、索引 CRLF ⇒ 从仓库恢复出来的不是原字节）。
+# 同一原因要求：备份 MANIFEST 的校验必须用 `git hash-object --no-filters`，
+# 否则 config.py（仓库内 CRLF）会被清洗成 LF 而**假报 MISMATCH**。
+backups/** -text
+
+# ── 根级治理文件同样禁止行尾转换（2026-09-29 追加）────────────────────
+# 依据：上面四条只覆盖了 trading/ docs/ scripts/ backups/ 四个**目录**，
+# 而 .gitattributes 的模式是「相对仓库根」，**顶层的 AGENTS.md / CODEMAP.md /
+# README.md 一个都没匹配上**（实测 `git ls-files --eol` 显示 attr/ 为空）。
+# 于是这三个文件是全仓唯一裸奔的跟踪文本文件：git add 时实测告警
+# "LF will be replaced by CRLF the next time Git touches it"。
+# 它们不是镜像的一部分（所以不违反 A 类逐字节契约），但 AGENTS.md 恰恰是
+# **铁律 15 本身的载体** —— 纪律文件在每次 checkout 被静默改写字节，是最不该发生的一类漂移。
+# 2026-09-29 实测三者 i/lf w/lf ⇒ 加 -text 不改动任何现有索引字节，纯预防。
+/AGENTS.md  -text
+/CODEMAP.md -text
+/UPGRADE_v5.0_SPEC.md -text
+/README.md  -text
+# .gitattributes 自己同样裸奔（它无法被自己的既有规则覆盖——先鸡还是先蛋）。
+# 2026-09-29 实测：加完上面三条后，git add 的告警**转移**到了 .gitattributes 本身。
+/.gitattributes -text
+/.gitignore   -text

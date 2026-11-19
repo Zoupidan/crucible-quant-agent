@@ -1,0 +1,17 @@
+[Unit]
+Description=HK Trading Agent - read-only web monitor (Basic Auth)
+After=network-online.target trading-agent.service
+
+[Service]
+Type=simple
+User=ubuntu
+EnvironmentFile=/home/ubuntu/trading/agent.env
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/agent/webui.py
+Restart=always
+RestartSec=5
+MemoryMax=300M
+NoNewPrivileges=true
+SyslogIdentifier=trading-web
+
+[Install]
+WantedBy=multi-user.target

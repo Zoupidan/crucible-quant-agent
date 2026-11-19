@@ -1,0 +1,15 @@
+[Unit]
+Description=Run HK Trading Agent external health watchdog every 1 min (D134)
+Documentation=file:///home/ubuntu/trading/docs/FOUNDATION_AUDIT_2026-09-12.md
+# 独立于 trading-agent.service：主服务停了，看门狗仍按点巡检（这正是 F-F 的教训）。
+# D134：间隔 15min → 1min（进程级停机需 ≤10min 恢复，见 TC-23）。
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Persistent=true
+Unit=health-watchdog.service
+
+[Install]
+WantedBy=timers.target

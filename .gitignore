@@ -1,0 +1,84 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 密钥与环境（严禁入库）
+trading/agent.env
+**/agent.env
+# ── 2026-09-13 凭据事故修复：**后缀变体此前未被任何规则覆盖** ──────────────
+# 实测已入库的活凭据副本（`**/agent.env` 匹配不到这些后缀）：
+#   agent.env.tmp / agent.env.pre_sync_20260913 / scratch/.../agent.env.bak
+# 已 `git rm --cached` 移出索引；注意：**历史里的副本仍在，必须轮换凭据**
+# （见 docs/SECRET_REMEDIATION_2026-09-13.md）。
+agent.env.*
+**/agent.env.*
+!**/agent.env.example
+**/agent.env.bak
+*.env.bak
+
+# ── 2026-09-12 提交前密钥审计（实测含真实凭据/私钥，绝不入库）──────────────
+# ⚠️ 事故记录：`2G4VHK.pem` 是生产服务器(101.32.184.127)的 SSH 私钥，此前
+#    未被任何规则覆盖；一次 `git add -A` 即把它写入本地历史。
+#    ❌ 2026-09-12 记的"已用 amend 撤除"是**错的**：amend 只让对象不可达，blob
+#       仍留在对象库里可被 `git cat-file --batch-all-objects` 捞出。2026-09-13
+#       实测命中 blob 5ad64b278f43a9f74a0358bf2cd1b5ebfa453643，与 2G4VHK.pem
+#       逐字节相同 ⇒ **生产服务器私钥可从本仓库恢复**。真正的清除只能靠历史
+#       重写，且**必须同时轮换密钥**（历史重写不能撤销已扩散的凭据）。
+#    教训：本规则曾被写在 WIP 分支上，`git checkout master` 后随分支回退而失效
+#    —— 安全规则必须落在 master，且必须用 `git check-ignore -v` 实测确认；
+#    并定期跑 `py scripts/secret_scan.py --tracked` 做机械核对（不靠自觉）。
+*.pem
+*.key
+*.ppk
+# 会话脚手架文档会整段引用 config，实测 13 个未跟踪文档内嵌真实 ark-/sk- 密钥
+.agents/**/DISPATCH.md
+.agents/**/BRIEFING.md
+.agents/**/handoff.md
+.agents/**/report.md
+.agents/**/survey_report.md
+.agents/**/PROJECT.md
+_fixwork/
+scratch/
+trading/scratch/
+*.tar.gz
+
+# 临时/交接产物
+_archive/
+_server_*.txt
+_wsl_check*.sh
+
+# opencode 本地实验残留
+.opencode/node_modules/
+
+# 运行期产出（由运行区 WSL /home/ubuntu/trading 管理，不入库）
+trading/backtests/
+trading/strategies/
+trading/evolution/
+trading/knowledge/entries/
+trading/state/
+trading/logs/
+trading/data/
+trading/ocwork/
+trading/策略产出/
+
+_server_hashes.tsv
+_wsl_hashes.tsv
+_server_private_20261021/
+_*_5m.csv
+
+# 本地工具 / Agent 临时工作区 / 离线快照归档（不入库）
+.agents/
+.workbuddy/
+deliver_20261024/
+backups/
+trading/backups/
+trading/_archive_*/
+docs/delivery/
+docs/research/
+docs/design/
+docs/shadow_book.json
+docs/company-org-chart.png
+/scripts/_*.py
+/scripts/_*.sh
+

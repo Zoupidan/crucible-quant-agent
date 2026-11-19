@@ -1,0 +1,10 @@
+[Unit]
+Description=HK Trading Agent flow/funding fast incremental prefetch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/agent/prefetch.py --flow-fast
+WorkingDirectory=/home/ubuntu/trading/agent
+Environment=TRADING_HOME=/home/ubuntu/trading
