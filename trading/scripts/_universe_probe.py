@@ -23,12 +23,35 @@ import config  # noqa: E402
 UA = {"User-Agent": "Mozilla/5.0 (research-probe)"}
 FAPI = "https://fapi.binance.com"
 NOW_MS = int(time.time() * 1000)
+ALLOWED_CONTRACT_TYPES = ("PERPETUAL", "TRADIFI_PERPETUAL")
+STABLECOIN_BASES = frozenset({
+    "USDC", "FDUSD", "USDE", "TUSD", "USDP", "DAI", "BUSD",
+    "EUR", "AEUR", "USTC", "USD1", "BFUSD", "PYUSD", "RLUSD",
+})
 
 
 def get(url, timeout=30):
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def filter_exchange_symbols(symbols):
+    """Filter Binance exchangeInfo symbols to non-stablecoin USDT perpetual/TradFi contracts."""
+    meta = {}
+    for s in symbols or []:
+        if s.get("quoteAsset") != "USDT":
+            continue
+        if s.get("contractType") not in ALLOWED_CONTRACT_TYPES:
+            continue
+        if (s.get("baseAsset") or "").upper() in STABLECOIN_BASES:
+            continue
+        meta[s["symbol"]] = {
+            "onboard_ms": int(s.get("onboardDate") or 0),
+            "status": s.get("status"),
+            "contractType": s.get("contractType"),
+        }
+    return meta
 
 
 def main():
@@ -38,16 +61,7 @@ def main():
     print("=" * 100)
 
     info = get(FAPI + "/fapi/v1/exchangeInfo")
-    meta = {}
-    for s in info.get("symbols", []):
-        if s.get("quoteAsset") != "USDT":
-            continue
-        if s.get("contractType") != "PERPETUAL":
-            continue
-        meta[s["symbol"]] = {
-            "onboard_ms": int(s.get("onboardDate") or 0),
-            "status": s.get("status"),
-        }
+    meta = filter_exchange_symbols(info.get("symbols", []))
     print("USDT 永续合约总数 = %d" % len(meta))
 
     tick = get(FAPI + "/fapi/v1/ticker/24hr")

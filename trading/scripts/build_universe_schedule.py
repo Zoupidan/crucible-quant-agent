@@ -99,6 +99,7 @@ def load_daily(symbol, path):
         missing = need - set(reader.fieldnames or [])
         if missing:
             raise ScheduleError("%s 缺列 %s" % (path, sorted(missing)))
+        has_qv = "quote_volume" in (reader.fieldnames or [])
         for row in reader:
             try:
                 ts = parse_ts(row["ts"])
@@ -106,7 +107,19 @@ def load_daily(symbol, path):
                 close = float(row["close"])
             except (TypeError, ValueError):
                 continue
-            day_turnover[ts.date()] += vol * close
+            turnover = None
+            if has_qv:
+                raw_qv = row.get("quote_volume")
+                if raw_qv is not None and str(raw_qv).strip() != "":
+                    try:
+                        qv = float(raw_qv)
+                        if qv > 0:
+                            turnover = qv
+                    except (TypeError, ValueError):
+                        pass
+            if turnover is None:
+                turnover = vol * close
+            day_turnover[ts.date()] += turnover
             prev = day_max_ts.get(ts.date())
             if prev is None or ts > prev:
                 day_max_ts[ts.date()] = ts
@@ -355,7 +368,7 @@ def main(argv=None):
 
     sched = build(args.data_root, args.tf, args.lookback_d, args.n,
                   args.months, args.min_coverage,
-                  source="scripts/build_universe_schedule.py pool=onboardDate<=2021-09-18")
+                  source="scripts/build_universe_schedule.py pool=PERPETUAL+TRADIFI_PERPETUAL(min_age_days>=120)")
     selfcheck(sched, args.tf)
 
     out = args.out

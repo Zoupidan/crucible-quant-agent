@@ -46,18 +46,26 @@ from datetime import datetime, timedelta, timezone
 BASE = "https://fapi.binance.com"
 UA = "universe-1d-fetch/1.0 (research; read-only)"
 MAX_PAGE = 1500
+ALLOWED_CONTRACT_TYPES = ("PERPETUAL", "TRADIFI_PERPETUAL")
+STABLECOIN_BASES = frozenset({
+    "USDC", "FDUSD", "USDE", "TUSD", "USDP", "DAI", "BUSD",
+    "EUR", "AEUR", "USTC", "USD1", "BFUSD", "PYUSD", "RLUSD",
+})
+DEFAULT_MIN_AGE_DAYS = 120
+HEADER = "ts,open,high,low,close,volume,taker_buy,quote_volume"
 
 
-def get_json(path, params=None, retries=4, timeout=25):
+def get_json(path, params=None, retries=4, timeout=25, opener=None):
     url = BASE + path
     if params:
         url += "?" + "&".join(
             "%s=%s" % (k, urllib.parse.quote_plus(str(v))) for k, v in params.items())
+    open_fn = opener or urllib.request.urlopen
     last = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_fn(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except (urllib.error.URLError, urllib.error.HTTPError, ValueError,
                 TimeoutError) as exc:
@@ -66,17 +74,20 @@ def get_json(path, params=None, retries=4, timeout=25):
     raise RuntimeError("GET %s failed: %s" % (path, last))
 
 
-def eligible_pool(horizon):
-    """Time-invariant pool: USDT-M perps whose onboardDate <= horizon.
+def eligible_pool(horizon, info=None, opener=None):
+    """Time-invariant pool: USDT-M PERPETUAL + TRADIFI_PERPETUAL whose onboardDate <= horizon.
 
-    Returns (pool, status_map).  Non-TRADING contracts are kept on purpose --
+    Excludes stablecoin base assets. Non-TRADING contracts are kept on purpose --
     dropping them would be survivorship bias, and the local dataset already
     deliberately retains delisted samples (FTT/LUNA).
     """
-    info = get_json("/fapi/v1/exchangeInfo")
+    if info is None:
+        info = get_json("/fapi/v1/exchangeInfo", opener=opener)
     pool, status = [], {}
     for s in info.get("symbols") or []:
-        if s.get("contractType") != "PERPETUAL" or s.get("quoteAsset") != "USDT":
+        if s.get("contractType") not in ALLOWED_CONTRACT_TYPES or s.get("quoteAsset") != "USDT":
+            continue
+        if (s.get("baseAsset") or "").upper() in STABLECOIN_BASES:
             continue
         ms = s.get("onboardDate")
         if not ms:
@@ -89,12 +100,12 @@ def eligible_pool(horizon):
     return pool, status
 
 
-def fetch_symbol(sym, tf, start_dt, end_ms):
+def fetch_symbol(sym, tf, start_dt, end_ms, opener=None):
     rows, cur = [], int(start_dt.timestamp() * 1000)
     while cur < end_ms:
         kl = get_json("/fapi/v1/klines",
                       {"symbol": sym, "interval": tf, "startTime": cur,
-                       "limit": MAX_PAGE})
+                       "limit": MAX_PAGE}, opener=opener)
         if not kl:
             break
         for k in kl:
@@ -129,12 +140,13 @@ def main(argv=None):
     ap.add_argument("--out-dir", required=True, help="scratch root; writes <out>/<tf>/*.csv")
     ap.add_argument("--tf", default="1d")
     ap.add_argument("--start", default="2021-09-17", help="window start, YYYY-MM-DD UTC")
-    ap.add_argument("--years", type=float, default=5.0, help="pool horizon in years")
+    ap.add_argument("--min-age-days", type=int, default=DEFAULT_MIN_AGE_DAYS,
+                    help="minimum listing age in days (default: 120)")
     ap.add_argument("--max", type=int, default=0, help="limit number of symbols (0 = all)")
     args = ap.parse_args(argv)
 
     now = datetime.now(timezone.utc)
-    horizon = now - timedelta(days=int(365.25 * args.years))
+    horizon = now - timedelta(days=args.min_age_days)
     start_dt = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     end_ms = int(now.timestamp() * 1000)
 
@@ -147,7 +159,7 @@ def main(argv=None):
 
     print("=" * 88)
     print("POOL 1D FETCH  tf=%s  start=%s  now=%s UTC" % (args.tf, args.start, now.strftime("%Y-%m-%d")))
-    print("pool horizon: onboardDate <= %s" % horizon.strftime("%Y-%m-%d"))
+    print("pool horizon: onboardDate <= %s (min_age_days=%d)" % (horizon.strftime("%Y-%m-%d"), args.min_age_days))
     print("pool size   : %d  (TRADING=%d, non-TRADING=%d)"
           % (len(pool), sum(1 for s in pool if status[s] == "TRADING"),
              sum(1 for s in pool if status[s] != "TRADING")))
@@ -168,10 +180,10 @@ def main(argv=None):
             continue
         path = os.path.join(outdir, sym + ".csv")
         with open(path, "w", newline="", encoding="utf-8") as f:
-            f.write("ts,open,high,low,close,volume,taker_buy\n")
+            f.write(HEADER + "\n")
             for k in kl:
-                f.write("%s,%s,%s,%s,%s,%s,%s\n" % (
-                    fmt_ts(k[0], args.tf), k[1], k[2], k[3], k[4], k[5], k[9]))
+                f.write("%s,%s,%s,%s,%s,%s,%s,%s\n" % (
+                    fmt_ts(k[0], args.tf), k[1], k[2], k[3], k[4], k[5], k[9], k[7]))
         manifest[sym] = {"bars": len(kl),
                          "first": fmt_ts(kl[0][0], args.tf),
                          "last": fmt_ts(kl[-1][0], args.tf),
@@ -183,6 +195,7 @@ def main(argv=None):
               encoding="utf-8") as f:
         json.dump({"generated_at": now.isoformat(), "tf": args.tf,
                    "start": args.start, "horizon": horizon.date().isoformat(),
+                   "min_age_days": args.min_age_days,
                    "pool_size": len(pool), "ok": len(manifest),
                    "failed": failed, "symbols": manifest}, f,
                   ensure_ascii=False, indent=1, sort_keys=True)
