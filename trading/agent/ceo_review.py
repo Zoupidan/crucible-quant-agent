@@ -26,7 +26,10 @@ log = logging.getLogger("ceo_review")
 
 HOTFIX_FILE = os.path.join(str(D_EVOLUTION), "audit_hotfixes.json")
 REVIEW_FILE = os.path.join(str(D_EVOLUTION), "ceo_review_latest.json")
+ORDERS_FILE = os.path.join(str(D_EVOLUTION), "ceo_orders.json")
 MAX_ORDERS_PER_REVIEW = 3
+MAX_REVIEWS_PER_DAY = 2
+EMERGENCY_COOLDOWN_S = 6 * 3600
 _FORBIDDEN_BRIEF = ", ".join(FORBIDDEN_FILES[:8])
 
 
@@ -110,6 +113,72 @@ def _dedup_pending(tasks):
     return [t for t in tasks if str(t.get("task", ""))[:60] not in pending]
 
 
+def _parse_review_record(prev, today_str):
+    """解析 ceo_review_latest.json 中的日期、时间戳与本日累计评估次数。"""
+    if not isinstance(prev, dict):
+        return "", None, 0
+    prev_date = str(prev.get("reviewed_date") or str(prev.get("reviewed_at") or "")[:10])
+    last_ts = prev.get("reviewed_at_ts")
+    if last_ts is not None:
+        try:
+            last_ts = float(last_ts)
+        except (TypeError, ValueError):
+            last_ts = None
+    if last_ts is None and prev.get("reviewed_at"):
+        try:
+            last_ts = datetime.datetime.strptime(
+                str(prev["reviewed_at"]), "%Y-%m-%d %H:%M:%S"
+            ).timestamp()
+        except ValueError:
+            last_ts = None
+    if prev_date == today_str:
+        try:
+            daily_count = int(prev.get("daily_count") or (0 if prev.get("dry_run") else 1))
+        except (TypeError, ValueError):
+            daily_count = 0 if prev.get("dry_run") else 1
+    else:
+        daily_count = 0
+    return prev_date, last_ts, daily_count
+
+
+def should_run_emergency_review(state=None):
+    """判断今日已完成早间评估后，是否触发日内紧急 CEO 复评。
+
+    硬约束（tracked in evolution/ceo_review_latest.json）：
+    - 仅在今日早间评估已完成的前提下启用；
+    - 每日总评估上限 MAX_REVIEWS_PER_DAY(2) 次，且距上次评估至少冷却 6 小时；
+    - 触发条件（满足其一）：
+      1) ceo_orders.json 中待执行的 CEO 模板/策略指令 >= 3 条；
+      2) audit_hotfixes.json 中存在未处理的 source="main_error" pending 条目。
+    """
+    today_str = datetime.date.today().isoformat()
+    prev = read_json(REVIEW_FILE, {})
+    prev_date, last_ts, daily_count = _parse_review_record(prev, today_str)
+    morning_done = ((state or {}).get("last_ceo_review_date") == today_str) or (prev_date == today_str)
+    if not morning_done:
+        return False
+    eff_count = max(daily_count, 1)
+    if eff_count >= MAX_REVIEWS_PER_DAY:
+        return False
+    if last_ts is not None and (time.time() - last_ts) < EMERGENCY_COOLDOWN_S:
+        return False
+
+    orders = read_json(ORDERS_FILE, [])
+    pending_orders = [
+        o for o in (orders if isinstance(orders, list) else [])
+        if isinstance(o, dict) and o.get("status") == "pending" and o.get("task") != "board_request"
+    ]
+    if len(pending_orders) >= 3:
+        return True
+
+    hotfixes = read_json(HOTFIX_FILE, [])
+    has_main_error = any(
+        isinstance(r, dict) and r.get("status") == "pending" and r.get("source") == "main_error"
+        for r in (hotfixes if isinstance(hotfixes, list) else [])
+    )
+    return has_main_error
+
+
 def run_ceo_system_review(state=None, force=False, dry_run=False):
     """每日系统评估入口。返回摘要文本；无新单返回简短说明。
 
@@ -119,8 +188,21 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
         state = load()
 
     today_str = datetime.date.today().isoformat()
-    if not force and state.get("last_ceo_review_date") == today_str:
-        return "CEO系统评估：今日已完成，跳过。"
+    already_today = (state.get("last_ceo_review_date") == today_str)
+    is_emergency = False
+    if not force and already_today:
+        if should_run_emergency_review(state):
+            is_emergency = True
+            log.warning("CEO系统评估：触发日内紧急复评（满足≥6h冷却且未达每日%d次上限）",
+                        MAX_REVIEWS_PER_DAY)
+        else:
+            return "CEO系统评估：今日已完成，跳过。"
+
+    prev_review = read_json(REVIEW_FILE, {})
+    _prev_date, _prev_ts, prev_count = _parse_review_record(prev_review, today_str)
+    if already_today and prev_count == 0:
+        prev_count = 1
+    now_ts = time.time()
 
     mats = _collect_materials(state)
     material_text = json.dumps(mats, ensure_ascii=False, default=str)[:9000]
@@ -175,6 +257,10 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
 
     record = {
         "reviewed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "reviewed_date": today_str,
+        "reviewed_at_ts": now_ts,
+        "daily_count": prev_count if dry_run else (prev_count + 1),
+        "review_kind": "emergency" if is_emergency else "daily",
         "cycle": (state or {}).get("cycle"),
         "assessment": result.get("assessment"),
         "bugs_found": result.get("bugs"),

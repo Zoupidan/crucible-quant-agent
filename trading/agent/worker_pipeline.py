@@ -161,12 +161,14 @@ def _telemetry(step: str, status: str, **extra):
 
 
 SHARED_QUANT_PREFIX = (
-    "【量化中台统一宪法与设计铁律（BTCUSDT 永续合约）】\n"
-    "1. 单标的硬约束：仅限 BTCUSDT 永续合约，周期限 '15m'（首选）/ '5m' / '1h' / '4h'；\n"
+    "【量化中台统一宪法与设计铁律（Binance USDT-M 混合永续池：Crypto + TradFi）】\n"
+    "1. 标的池与周期：面向 Binance USDT-M 混合永续合约池（Crypto 主流币与 TradFi 美股/ETF/大宗商品"
+    "永续按近 30 日 USDT 成交额动态排序轮换），周期限 '15m'（首选）/ '5m' / '1h' / '4h'；\n"
     "2. 非对称赔率与正交协同 (D-001 / D-026 / D-028)：严禁单因子裸奔，优先构造具有明确"
     "经济学因果逻辑、低假阳性与跨家族正交性的多因子信号组合；\n"
-    "3. 重点特征方向：优先能流与吸收（CVD / Taker Delta）、波动率挤压相变（Squeeze / Expansion）、"
-    "长影线流动性拒决等因果驱动特征，避免传统自相关均线指标；\n"
+    "3. 重点特征方向：兼顾 Crypto 24/7 连续订单流与能流吸收（CVD / Taker Delta）、波动率挤压相变"
+    "（Squeeze / Expansion），以及 TradFi 盘前盘后开盘跳空缺口、时段流动性迁移与日内动量持续性，"
+    "避免传统自相关均线指标；\n"
     "4. 状态门控与门限纪律：state_gate 推荐 vol_expand（首选）、trend_up、trend_down 或 null；"
     "严禁使用 vol_squeeze（c1045 证实假突破严重亏损）；组合含 2~3 个不同家族正交因子，"
     "权重总和归一化为 1.0，门限 score_threshold 必须在 0.60 ~ 0.75 之间；\n"
@@ -212,10 +214,11 @@ def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dic
         + rules_block
         + delta_block
         + "你是量化团队的【因子特征挖掘师 (Alpha Miner)】。\n"
-        + "你的职责：为 BTCUSDT 永续合约，从上方**已注册的真实因子库**中筛选 3~4 个"
+        + "你的职责：为 Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品按 30 日成交额动态排序），"
+        + "从上方**已注册的真实因子库**中筛选 3~4 个"
         + "具有经济学因果逻辑、正交性高的微观结构与量价因子。\n\n"
         + "【设计要求】:\n"
-        + "1. 重点选取能流与吸收（CVD/Taker Delta）、波动率相变（Squeeze）、长影线反转类；\n"
+        + "1. 重点选取能流与吸收（CVD/Taker Delta）、波动率相变（Squeeze）、开盘跳空/日内持续性与长影线反转类；\n"
         + "2. 避免传统自相关均线指标，强调因果驱动；\n"
         + "3. **严禁发明新因子名**（如 xxx_v1_v1）——因子必须真实可加载，"
         + "否则整条提案在回测层必然报错；\n"
@@ -282,7 +285,8 @@ def _step_architect_combos(mined_factors: List[Dict[str, Any]], state: Dict[str,
         + delta_block
         + f"【本轮 AlphaMiner 筛出底层因子（必须从中组合）】:\n{f_desc}\n\n"
         + "你是量化团队的【多因子组合架构师 (Combo Architect)】。\n"
-        + "你的职责：将上述底层因子组合成严谨的【D-003 factor_combo 状态门控策略】。\n\n"
+        + "你的职责：面向 Binance USDT-M 混合永续池（Crypto + TradFi 永续），"
+        + "将上述底层因子组合成严谨的【D-003 factor_combo 状态门控策略】。\n\n"
         + "【架构要求】:\n"
         + "1. 每个组合必须包含 2~3 个不同家族的正交因子（如 能流 + 波动率扩张），权重总和归一化为 1.0；\n"
         + "2. 状态门控 state_gate：推荐 vol_expand (首选), trend_up, trend_down, 或 null；严禁 vol_squeeze；\n"

@@ -1015,10 +1015,15 @@ def _ceo_directives_block(top_paused: int = 8, top_notes: int = 5) -> str:
     return "\n\n".join(parts)
 
 
-def _candidate_pool_scored() -> Tuple[List[str], Dict[str, float]]:
+MIN_HEALTHY_POOL = 24
+
+
+def _candidate_pool_scored(cycle: Optional[int] = None) -> Tuple[List[str], Dict[str, float]]:
     """带评分的候选池：活跃因子按 |IC| 降序（第一梯队在前），其余补位评分为 0。
 
     只约束机械采样器；LLM 路径仍可自由提名（探索自由保留）。
+    D-139：非烧透健康池低于 MIN_HEALTHY_POOL(24) 时，按 Epoch(cycle//10) 确定性顺序
+    从真实注册表补齐至 24 个（严格剔除暂停、隔离与烧透因子），消除 35→9 饿死。
     """
     ordered: List[str] = []
     scores: Dict[str, float] = {}
@@ -1074,19 +1079,28 @@ def _candidate_pool_scored() -> Tuple[List[str], Dict[str, float]]:
                          _before_b - len(ordered), _before_b, len(ordered), len(_bk))
     except Exception as e:  # noqa: BLE001
         _degrade("burned_regions_scored", e, "d062_exclusion_off")
-    if len(ordered) < 2:
+    if len(ordered) < MIN_HEALTHY_POOL:
         try:
             import signal_sandbox
             _q2 = signal_sandbox.quarantined_names()
             _burned_fb, _ = _burned_regions()
+            _cyc = cycle if cycle is not None else _BURNED_CACHE.get("cycle")
+            _epoch = int(_cyc or 0) // 10
+            _cands = []
             for k in sorted(signal_sandbox.load_registry()):
                 _kn = str(k).split("@")[0]
                 if k not in scores and not ceo_controls.is_paused(k) \
                         and _kn not in (_q2 or ()) and _kn not in (_burned_fb or ()):
+                    _cands.append(k)
+            if _cands:
+                _rot = (_epoch * MIN_HEALTHY_POOL) % len(_cands)
+                _cands = _cands[_rot:] + _cands[:_rot]
+                _need = MIN_HEALTHY_POOL - len(ordered)
+                for k in _cands[:_need]:
                     ordered.append(k)
                     scores[k] = 0.0
         except Exception as e:  # noqa: BLE001
-            _degrade("registry_nonburned_fallback", e, "pool_below_2")
+            _degrade("registry_nonburned_fallback", e, "pool_below_min_healthy")
     return ordered, scores
 
 
@@ -1374,7 +1388,7 @@ def _synthesize_factor_combos(state: Dict[str, Any], max_combos: int = 8) -> Lis
       该纪律**仍成立**，但它当初保护的「总结构数 8」是**错的**（实际 39~52）。
     ⚠️ 残留混淆：`tf`/`method` 仍由 `i%4` 决定，与族号 `i%3` 不完全正交。
     """
-    ordered, _scores = _candidate_pool_scored()
+    ordered, _scores = _candidate_pool_scored(cycle=state.get("cycle"))
     candidate_factors = ordered or _candidate_factor_pool()
     _failed_sets = _known_failed_factor_sets()
 
@@ -1486,7 +1500,7 @@ def _steer_consensus_15m(state: Dict[str, Any], max_specs: int = 6) -> List[Dict
     """定向增发通道：在 15m 周期上优先生成 factor_consensus 多因子共识策略。"""
     if max_specs <= 0:
         return []
-    ordered, _scores = _candidate_pool_scored()
+    ordered, _scores = _candidate_pool_scored(cycle=state.get("cycle"))
     candidate_factors = ordered or _candidate_factor_pool()
     if _cvd_non_discriminative():
         _non_cvd = [f for f in candidate_factors if str(f).split("@")[0] not in _CVD_CLASS_FACTORS]
@@ -2434,6 +2448,115 @@ def _strategy_epoch_snapshot(state: Dict[str, Any], cyc: int) -> Dict[str, Any]:
     return snap
 
 
+def _zero_guard_fallback_specs(cycle: int, syms: List[str]) -> List[Dict[str, Any]]:
+    """[STRAT-ZERO-GUARD]：过滤/动作清空候选时合成最多 3 条跨家族非烧透兜底策略。"""
+    try:
+        import signal_sandbox
+        _q = set(signal_sandbox.quarantined_names() or ())
+        _reg = signal_sandbox.load_registry() or {}
+    except Exception:  # noqa: BLE001
+        _q, _reg = set(), {}
+    try:
+        _burned, _ = _burned_regions()
+    except Exception:  # noqa: BLE001
+        _burned = {}
+
+    pool_cands, _ = _candidate_pool_scored(cycle=cycle)
+    seen = set()
+    healthy: List[str] = []
+    for raw_name in list(pool_cands) + sorted(_reg) + list(_FALLBACK_FACTOR_POOL):
+        fn = str(raw_name).split("@")[0].strip()
+        if not fn or fn in seen:
+            continue
+        if ceo_controls.is_paused(fn) or template_breaker.is_banned(fn):
+            continue
+        if fn in _q or fn in (_burned or ()):
+            continue
+        try:
+            if not factor_combo.factor_exists(fn):
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        seen.add(fn)
+        healthy.append(fn)
+    if len(healthy) < 2:
+        return []
+
+    by_cls: Dict[str, List[str]] = {}
+    for fn in healthy:
+        cls = "其它"
+        for pref, label in _FACTOR_CLASS_HINTS:
+            if fn.startswith(pref):
+                cls = label
+                break
+        by_cls.setdefault(cls, []).append(fn)
+    cls_names = sorted(by_cls)
+    pairs: List[Tuple[str, str]] = []
+    used_sets = set()
+    epoch = int(cycle or 1) // 10
+    if len(cls_names) >= 2:
+        for i in range(len(cls_names)):
+            for j in range(i + 1, len(cls_names)):
+                ca = by_cls[cls_names[(i + epoch) % len(cls_names)]]
+                cb = by_cls[cls_names[(j + epoch) % len(cls_names)]]
+                fa, fb = ca[0], cb[0]
+                fs = frozenset((fa, fb))
+                if fa != fb and fs not in used_sets:
+                    used_sets.add(fs)
+                    pairs.append((fa, fb))
+                if len(pairs) >= 3:
+                    break
+            if len(pairs) >= 3:
+                break
+    for i in range(len(healthy)):
+        if len(pairs) >= 3:
+            break
+        for j in range(i + 1, len(healthy)):
+            fa, fb = healthy[i], healthy[j]
+            fs = frozenset((fa, fb))
+            if fs not in used_sets:
+                used_sets.add(fs)
+                pairs.append((fa, fb))
+            if len(pairs) >= 3:
+                break
+
+    tpl = next((t for t in ("factor_combo", "factor_consensus", "factor_rank")
+                if not ceo_controls.is_paused(t)), "factor_combo")
+    tfs = [t for t in ("15m", "1h", "5m") if t in CRYPTO_TFS] or list(CRYPTO_TFS)
+    base_specs: List[Dict[str, Any]] = []
+    for idx, (fa, fb) in enumerate(pairs[:3]):
+        prop = {
+            "template": tpl,
+            "symbol": "BTCUSDT",
+            "tf": tfs[idx % len(tfs)],
+            "params": {
+                "factors": [
+                    {"name": fa, "weight": 0.55, "direction": 1, "params": {}},
+                    {"name": fb, "weight": 0.45, "direction": 1, "params": {}},
+                ],
+                "method": "weighted_score",
+                "score_threshold": 0.65,
+                "state_gate": ("vol_expand", "trend_up", None)[idx % 3],
+                **_atr_exit_variant(),
+            },
+            "rationale": f"[STRAT-ZERO-GUARD] cycle={cycle} 跨家族非烧透兜底: {fa}+{fb}",
+        }
+        norm_s = _normalize(prop)
+        if norm_s and norm_s not in base_specs:
+            base_specs.append(norm_s)
+    if not base_specs:
+        return []
+    expanded = _expand_by_universe(base_specs, cycle, syms=syms)
+    out: List[Dict[str, Any]] = []
+    seen_keys = set()
+    for s in expanded:
+        k = spec_key(s)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            out.append(s)
+    return out
+
+
 def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
     # D-063（2026-09-25 用户令「实现墓碑标记，停止失败族群继演化」）执行点。
     # 为什么挂在 strategy 而不是 evolve：evolve.py 属 20 禁区不可改；而 strategy
@@ -2762,6 +2885,10 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
     specs = _apply_spec_cap(_uniq, cycle=_cycle, syms=_syms)
     # D-131：analyze 的机器动作在此生效（隔离 => 丢弃；权重 => ±0.1 后归一）
     specs, _aa_stats = _apply_analysis_actions(specs, _cycle)
+    if not specs:
+        specs = _zero_guard_fallback_specs(_cycle, _syms)
+        log.warning("[STRAT-ZERO-GUARD] cycle=%d 过滤/动作后 specs=0，合成 %d 条确定性兜底 factor_combo 策略防回测空仓",
+                    _cycle, len(specs))
 
     path = getattr(config, "D_STRATEGIES", D_STRATEGIES) / f"c{_cycle:03d}.json"
     write_json_atomic(path, specs)

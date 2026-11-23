@@ -463,7 +463,10 @@ class TestKnowledgeNode(unittest.TestCase):
             # LLM-CACHE（2026-11-18）：worker_pipeline.py 对齐 Step1/Step2 共享静态前缀
             #   SHARED_QUANT_PREFIX 与 Epoch 冻结因子库快照，_call_worker 签名 100% 不变。
             #   旧值 df52279f7152c4f8bd4330435c17ed50。
-            "trading/agent/worker_pipeline.py": "613d68addc31fc64e0e371f50929c82f",
+            # D-139（2026-11-23）：worker_pipeline.py 更新为 Binance USDT-M 混合永续池
+            #   （Crypto + TradFi）提示词，静态前缀字节稳定性与签名保持不变。
+            #   旧值 613d68addc31fc64e0e371f50929c82f。
+            "trading/agent/worker_pipeline.py": "19a8e37216aef9089f0dab53bfba45e5",
             # D-135-RW（2026-11-13）：终审怀疑 #2 返工——_ATR_DEFAULTS 补 trail_atr=2.0、
             #   删除静态 trail_act 预填（严禁固定百分比短路撮合层动态 1R 缓冲），同批锚。
             # D-135-RW 二次（终审对抗 #3 高危旁路）：部分 ATR 键输入逐键补齐（全缺全注

@@ -3,7 +3,7 @@
 因子中台特性：
 1. 学习方向：聚焦纯函数因子公式、时序算子 (ts_rank/ts_corr/ts_std)、订单流微观结构与状态门控。
 2. 数据契约：每个条目携带标准 factor_meta 元数据规范 (公式/因子类型/数据依赖/适用状态/失效条件)。
-3. 单标的契约：严格适配 BTCUSDT 5m/15m/1h 周期。
+3. 标的池契约：适配 Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品按 30 日成交额动态排序）5m/15m/1h/4h 周期。
 """
 import json
 import os
@@ -25,9 +25,9 @@ PROCUREMENT_FILE = D_EVOLUTION / "procurement.json"
 log = logging.getLogger("learn")
 
 FACTOR_TOPICS = [
-    "WorldQuant 101 与单标的加密量价因子表达式构建 (ts_rank, ts_corr, ts_std, ts_mean)",
+    "WorldQuant 101 与 Crypto/TradFi 混合永续量价因子表达式构建 (ts_rank, ts_corr, ts_std, ts_mean)",
     "订单流微观结构因子：CVD 动量与背离、主动买卖量不平衡、冰山单吸收",
-    "市场状态自适应因子：波动率挤压 (vol_squeeze)、趋势爆发 (trend_up/down)、极端插针清算反转",
+    "跨市场状态自适应因子：Crypto 24/7 波动率挤压与趋势爆发、TradFi 开盘跳空与日内动量持续性",
     "多因子加权合成与正交化：连续因子标准化与滚动 z-score 加权组合模式",
     "离散因子投票共识：多指标法定人数 (quorum) 过滤与假突破规避",
     "非线性状态门控机制：基于波动率/动量状态的开仓条件门控",
@@ -467,7 +467,7 @@ def _pick_topic(state: Dict[str, Any]) -> str:
         "近期审计意见与进化教训如下：\n"
         + "\n".join(f"- {p}" for p in ctx_parts[:8])
         + avoid
-        + "\n\n请针对 BTCUSDT 永续合约单标的，选出**下一个最值得挖掘与构建**的量化因子或组合研究主题。\n"
+        + "\n\n请针对 Binance USDT-M 混合永续池（Crypto 24/7 订单流与波动率 + TradFi 股票/ETF/大宗商品开盘跳空与日内持续性），选出**下一个最值得挖掘与构建**的量化因子或组合研究主题。\n"
         '只输出 JSON: {"topic":"主题短语","why":"一句话依据"}'
     )
     try:
@@ -590,7 +590,7 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         }
     prompt = (
         f"你是量化因子中台研究员。当前研究主题：{topic}。\n"
-        "方法论立场：构建聚焦 **BTCUSDT 单标的 (5m/15m/1h)** 的高质量量化因子卡片 (FactorCard)。\n"
+        "方法论立场：构建适配 **Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品，5m/15m/1h/4h）** 的高质量量化因子卡片 (FactorCard)，兼顾 24/7 加密订单流/波动率相变与 TradFi 开盘跳空/日内持续性特征。\n"
         "每个因子必须具备清晰的数学/逻辑公式、明确的市场状态依赖 (market_state)、失效条件 (invalidation) 与先验方向。\n\n"
         "给出 3~4 个具体可实现为纯函数的因子卡片资产，每个条目包含：\n"
         "- name: 简短名称 (英文/拼音标识，如 Alpha101_006_v1)\n"

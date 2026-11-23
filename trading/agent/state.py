@@ -174,12 +174,12 @@ def summarize_node(node_name, raw_digest, llm):
     """把节点原始输出压缩成 ≤120 字摘要。LLM 失败时本地截断兜底，绝不阻塞主循环。
 
     Layer 0/1 优化：
-    - 结构化短 digest（<=150 字且属于结构化节点）直接短路透传，不调用 LLM 且不写缓存；
+    - 结构化短 digest（<=300 字且属于结构化节点）直接短路透传，不调用 LLM 且不写缓存；
     - 其余长摘要（analyze/learn/audit 等）走纯标准库 CAS 缓存（state/llm_cas_cache.json，
       500 条 LRU + 6h TTL），仅在 LLM 成功且非本地兜底时落盘，命中零写盘。
     """
     raw_text = "" if raw_digest is None else str(raw_digest).strip()
-    if node_name in _STRUCTURED_SHORT_NODES and len(raw_text) <= 150:
+    if node_name in _STRUCTURED_SHORT_NODES and len(raw_text) <= 300:
         return raw_text
 
     cache_key = hashlib.sha256(

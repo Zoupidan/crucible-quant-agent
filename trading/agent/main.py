@@ -107,10 +107,20 @@ def _write_error_hotfix(state, e):
     return "new"
 
 
+def _d060_quota_exhausted() -> bool:
+    """只读检查 self_improve D-060 日闸预算是否已耗尽。"""
+    try:
+        from nodes import self_improve as _si
+        return bool(_si._quota_exhausted())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def handle_cycle_error(state, e):
     """节点级自愈：连续失败≤2 次原地重试；超过则先交给 CEO/self_improve 修复，
-    CEO 也修不了（同类任务已 failed）才升级通知人。"""
+    CEO 也修不了（同类任务已 failed）或 D-060 耗尽仍连续失败才升级通知人。"""
     node = state["node"]
+    state.setdefault("errors", {})
     state["errors"][node] = state["errors"].get(node, 0) + 1
     n = state["errors"][node]
     log.error("节点 %s 第 %d 次失败: %s", node, n, e)
@@ -119,15 +129,27 @@ def handle_cycle_error(state, e):
         time.sleep(60 * n)
         return  # 原节点重试
     level = _write_error_hotfix(state, e)
+    quota_exhausted = _d060_quota_exhausted()
     if level == "escalate":
         notify.alert_error(f"cycle {state['cycle']} 节点 {node} 连续{n}次失败，"
                            f"且CEO/self_improve未解决，升级到董事会\n"
                            f"{type(e).__name__}: {e}")
+    elif n >= 5 and (n in (5, 15, 30) or n % 15 == 0):
+        notify.alert_error(f"cycle {state['cycle']} 节点 {node} 连续{n}次失败"
+                           f"(hotfix={level}, D-060耗尽={quota_exhausted})，升级到董事会\n"
+                           f"{type(e).__name__}: {e}")
     else:
-        log.info("节点 %s 连续失败，已交给CEO/self_improve修复(hotfix=%s)，暂不打扰董事会",
-                 node, level)
-    # 把状态机指向 self_improve，避免重启后继续在同一坏节点 crash-loop
-    state["node"] = "self_improve"
+        log.info("节点 %s 连续失败(第%d次)，已交给CEO/self_improve修复(hotfix=%s, D-060耗尽=%s)，暂不打扰董事会",
+                 node, n, level, quota_exhausted)
+    if quota_exhausted:
+        # D-060 日闸耗尽时切入 self_improve 会立即 0s 跳过并回到死节点形成 crash-loop；
+        # 改为重置到 strategy 让主循环跳出死节点。
+        log.warning("D-060 日闸预算已耗尽，跳过 self_improve 并将节点重置为 strategy "
+                    "(原失败节点=%s, 第%d次, cycle=%s)", node, n, state.get("cycle"))
+        state["node"] = "strategy"
+    else:
+        # 把状态机指向 self_improve，避免重启后继续在同一坏节点 crash-loop
+        state["node"] = "self_improve"
     st.save(state)
     time.sleep(15)
     sys.exit(1)
