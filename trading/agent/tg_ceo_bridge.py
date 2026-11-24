@@ -26,8 +26,9 @@ import urllib.error
 import urllib.request
 
 _AGENT_DIR = Path(__file__).resolve().parent
-if str(_AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(_AGENT_DIR))
+for _p in (_AGENT_DIR, _AGENT_DIR / "nodes"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import board_request
 import ceo_review

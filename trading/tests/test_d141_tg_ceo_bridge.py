@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -457,6 +458,24 @@ class TestPollOnceAndResilience(_BaseTempEnv):
         self.assertNotIn(FAKE_TOKEN, log_msg)
         self.assertIn("bot<REDACTED>", exc_msg)
         self.assertIn("bot<REDACTED>", log_msg)
+
+    def test_direct_cli_import_without_pythonpath(self):
+        clean_env = dict(os.environ)
+        clean_env["PYTHONPATH"] = ""
+        proc = subprocess.run(
+            [sys.executable, "-c", "import tg_ceo_bridge; print('OK')"],
+            cwd=str(_AGENT_DIR),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"直接导入 tg_ceo_bridge 失败: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+        self.assertIn("OK", proc.stdout)
 
 
 if __name__ == "__main__":
