@@ -1,0 +1,25 @@
+[Unit]
+Description=HK Trading Agent - Telegram Board CEO Bridge (D-141)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/trading/agent
+EnvironmentFile=/home/ubuntu/trading/agent.env
+Environment=TRADING_HOME=/home/ubuntu/trading
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/agent/tg_ceo_bridge.py
+Restart=always
+RestartSec=5
+MemoryHigh=256M
+MemoryMax=384M
+NoNewPrivileges=true
+SyslogIdentifier=trading-tg-ceo
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

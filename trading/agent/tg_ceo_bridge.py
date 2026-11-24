@@ -1,0 +1,1114 @@
+"""Telegram 董事会 <-> CEO 对话桥（D-141）。
+
+职责边界：
+1. 纯 Python 3.11+ 标准库 + 仓库第一方模块（D-006）。
+2. 只做 Telegram 长轮询收发、权限/触发校验、只读采集实时运行态、调用 CEO LLM、
+   并把明确批复/派单路由到既有唯一通道：
+   - 董事会批复 -> `board_request.approve` / `board_request.reject`
+   - 工程修复单 -> `evolution/audit_hotfixes.json`（先过 `guard.is_forbidden` + `self_improve_scope_check`，越权转 `guard.record_zone_proposal`）
+   - 研究任务/暂停搜索 -> `strategies/user_tasks.json`
+3. 严禁写 `state/state.json`（由 `main.py` 单写者拥有）。
+4. 严禁在日志、异常、回溯中暴露 `TG_BOT_TOKEN`。
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+import urllib.error
+import urllib.request
+
+_AGENT_DIR = Path(__file__).resolve().parent
+if str(_AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(_AGENT_DIR))
+
+import board_request
+import ceo_review
+import config
+import guard
+import llm
+import notify
+import relax_ladder
+import state
+import stats
+
+try:
+    from self_improve import self_improve_scope_check
+except ImportError:
+    from nodes.self_improve import self_improve_scope_check
+
+log = logging.getLogger("tg_ceo_bridge")
+
+MAX_MESSAGE_AGE_S = 300
+MAX_RECENT_TURNS = 6
+MAX_ACTION_AUDIT = 50
+MAX_CHUNK_LEN = 3900
+DEFAULT_POLL_TIMEOUT_S = 30
+
+_CMD_PREFIX_RE = re.compile(
+    r"^/(?:ceo|status|approve|reject)(?:@([A-Za-z0-9_]+))?(?=\s|$)",
+    re.IGNORECASE,
+)
+_BOT_TOKEN_URL_RE = re.compile(r"bot\d+:[A-Za-z0-9_\-]+")
+_BARE_TOKEN_RE = re.compile(r"\b\d{8,12}:[A-Za-z0-9_\-]{20,}")
+
+
+# ---------------------------------------------------------------------------
+# 路径与配置读取（支持单测 patch config.D_* 与环境变量）
+# ---------------------------------------------------------------------------
+def _d_state() -> Path:
+    return Path(getattr(config, "D_STATE", _AGENT_DIR.parent / "state"))
+
+
+def _d_evolution() -> Path:
+    return Path(getattr(config, "D_EVOLUTION", _AGENT_DIR.parent / "evolution"))
+
+
+def _d_strategies() -> Path:
+    return Path(getattr(config, "D_STRATEGIES", _AGENT_DIR.parent / "strategies"))
+
+
+def _bot_token() -> str:
+    return os.environ.get("TG_BOT_TOKEN", "").strip()
+
+
+def _chat_id() -> str:
+    return os.environ.get("TG_CHAT_ID", "").strip()
+
+
+def _tg_api_base() -> str:
+    base = (
+        os.environ.get("TG_API_BASE")
+        or os.environ.get("TG_API")
+        or getattr(config, "TG_API", "")
+        or "https://api.telegram.org"
+    )
+    return str(base).strip().rstrip("/")
+
+
+def _owner_user_ids() -> Set[int]:
+    raw = os.environ.get("TG_OWNER_USER_IDS", "").strip()
+    if not raw:
+        return set()
+    out: Set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            out.add(int(tok))
+        except ValueError:
+            log.warning("TG_OWNER_USER_IDS 含非法整数项，已忽略: %r", tok[:32])
+    return out
+
+
+def _sanitize_token_text(text: Any, token: str = "") -> str:
+    """脱敏任何可能包含 Telegram Bot Token 的文本/URL。"""
+    s = str(text or "")
+    tok = (token or _bot_token() or "").strip()
+    if tok:
+        s = s.replace(f"bot{tok}", "bot<REDACTED>")
+        s = s.replace(tok, "<REDACTED>")
+    s = _BOT_TOKEN_URL_RE.sub("bot<REDACTED>", s)
+    s = _BARE_TOKEN_RE.sub("<REDACTED>", s)
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Telegram Bot API 基础通信
+# ---------------------------------------------------------------------------
+def _tg_api(
+    method: str,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: int = 40,
+) -> Dict[str, Any]:
+    """调用 Telegram Bot API；异常信息严禁暴露 bot token 或含 token 的完整 URL。"""
+    token = _bot_token()
+    if not token:
+        raise RuntimeError("TG_BOT_TOKEN 未配置")
+    url = f"{_tg_api_base()}/bot{token}/{method}"
+    if payload is None:
+        req = urllib.request.Request(url, method="GET")
+    else:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:300]
+        except Exception:  # noqa: BLE001
+            pass
+        detail = _sanitize_token_text(f"HTTP {e.code} {e.reason} {err_body}", token)
+        log.warning("Telegram API %s HTTPError: %s", method, detail)
+        raise RuntimeError(f"Telegram API {method} 失败: {detail}") from None
+    except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError, ValueError) as e:
+        detail = _sanitize_token_text(f"{type(e).__name__}: {e}", token)
+        log.warning("Telegram API %s 调用异常: %s", method, detail)
+        raise RuntimeError(f"Telegram API {method} 异常: {detail}") from None
+
+    if not isinstance(data, dict) or not data.get("ok"):
+        code = data.get("error_code") if isinstance(data, dict) else None
+        desc = _sanitize_token_text(
+            data.get("description", "unknown error") if isinstance(data, dict) else "invalid response",
+            token,
+        )
+        log.warning("Telegram API %s 返回 ok=False (%s): %s", method, code, desc)
+        raise RuntimeError(f"Telegram API {method} 拒绝 ({code}): {desc}")
+    return data
+
+
+def _get_bot_identity() -> Tuple[Optional[int], str]:
+    """查询机器人身份 `(bot_id, bot_username)`，支持环境变量用户名兜底。"""
+    env_uname = os.environ.get("TG_BOT_USERNAME", "").strip().lstrip("@")
+    try:
+        resp = _tg_api("getMe", payload=None, timeout=15)
+        res = resp.get("result") or {}
+        raw_id = res.get("id")
+        bot_id = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else None
+        uname = str(res.get("username") or "").strip().lstrip("@") or env_uname
+        return bot_id, uname
+    except Exception as e:  # noqa: BLE001
+        if env_uname:
+            log.warning("getMe 失败，降级使用 TG_BOT_USERNAME=%s (%s)",
+                        env_uname, _sanitize_token_text(e))
+            return None, env_uname
+        raise
+
+
+def _send_typing(chat_id: Any) -> None:
+    """尽最大努力发送 typing 状态，失败不阻断主流程。"""
+    try:
+        _tg_api("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=10)
+    except Exception as e:  # noqa: BLE001
+        log.debug("sendChatAction 失败(忽略): %s", _sanitize_token_text(e))
+
+
+def _chunk_text(text: str, limit: int = MAX_CHUNK_LEN) -> List[str]:
+    """按换行或空白边界切分超长纯文本，每块不超过 `limit` 字符。"""
+    clean = str(text or "").strip()
+    if not clean:
+        return ["(空回复)"]
+    if len(clean) <= limit:
+        return [clean]
+    chunks: List[str] = []
+    rest = clean
+    while rest:
+        if len(rest) <= limit:
+            chunks.append(rest)
+            break
+        cut = rest.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = rest.rfind(" ", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+        part = rest[:cut].rstrip()
+        if not part:
+            part = rest[:limit]
+            cut = limit
+        chunks.append(part)
+        rest = rest[cut:].lstrip("\n")
+    return chunks
+
+
+def _send_reply(
+    chat_id: Any,
+    text: str,
+    reply_to_message_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """纯文本分段回复（不传 parse_mode，避免下划线/方括号触发 HTTP 400）。"""
+    results: List[Dict[str, Any]] = []
+    for idx, chunk in enumerate(_chunk_text(text, limit=MAX_CHUNK_LEN)):
+        payload: Dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+        if idx == 0 and reply_to_message_id is not None:
+            payload["reply_to_message_id"] = reply_to_message_id
+        results.append(_tg_api("sendMessage", payload, timeout=20))
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 桥接状态持久化与安全/触发判定
+# ---------------------------------------------------------------------------
+def _bridge_state_path() -> Path:
+    return _d_state() / "tg_ceo_bridge_state.json"
+
+
+def _default_bridge_state() -> Dict[str, Any]:
+    return {
+        "last_update_id": None,
+        "recent_turns": [],
+        "action_audit": [],
+    }
+
+
+def _load_bridge_state(path: Optional[Path] = None) -> Dict[str, Any]:
+    p = Path(path) if path is not None else _bridge_state_path()
+    raw = state.read_json(p, _default_bridge_state())
+    if not isinstance(raw, dict):
+        return _default_bridge_state()
+    last_uid = raw.get("last_update_id")
+    if last_uid is not None and not isinstance(last_uid, bool):
+        try:
+            last_uid = int(last_uid)
+        except (TypeError, ValueError):
+            last_uid = None
+    else:
+        last_uid = None
+    turns = raw.get("recent_turns")
+    audit = raw.get("action_audit")
+    return {
+        "last_update_id": last_uid,
+        "recent_turns": list(turns)[-MAX_RECENT_TURNS:] if isinstance(turns, list) else [],
+        "action_audit": list(audit)[-MAX_ACTION_AUDIT:] if isinstance(audit, list) else [],
+    }
+
+
+def _save_bridge_state(bridge_state: Dict[str, Any], path: Optional[Path] = None) -> None:
+    p = Path(path) if path is not None else _bridge_state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "last_update_id": bridge_state.get("last_update_id"),
+        "recent_turns": list(bridge_state.get("recent_turns") or [])[-MAX_RECENT_TURNS:],
+        "action_audit": list(bridge_state.get("action_audit") or [])[-MAX_ACTION_AUDIT:],
+    }
+    state.write_json_atomic(p, payload)
+
+
+def _drain_backlog_once() -> Optional[int]:
+    """首次启动且无 offset 记录时，一次性排空历史积压并返回最大 update_id。"""
+    resp = _tg_api(
+        "getUpdates",
+        {"timeout": 0, "allowed_updates": ["message"]},
+        timeout=15,
+    )
+    updates = resp.get("result") or []
+    ids = [
+        int(u["update_id"])
+        for u in updates
+        if isinstance(u, dict) and u.get("update_id") is not None and not isinstance(u["update_id"], bool)
+    ]
+    return max(ids) if ids else None
+
+
+def _msg_text(msg: Any) -> str:
+    if not isinstance(msg, dict):
+        return ""
+    return str(msg.get("text") or msg.get("caption") or "").strip()
+
+
+def is_authorized_message(
+    msg: Any,
+    allowed_chat_id: str,
+    owner_user_ids: Set[int],
+) -> bool:
+    """fail-closed 鉴权：禁止 bot、检查 chat_id 白名单与 owner_user_ids。"""
+    if not isinstance(msg, dict):
+        return False
+    allowed_chat = str(allowed_chat_id or "").strip()
+    if not allowed_chat:
+        return False
+    sender = msg.get("from")
+    if not isinstance(sender, dict) or sender.get("is_bot") is True:
+        return False
+
+    raw_uid = sender.get("id")
+    sender_id: Optional[int] = None
+    if raw_uid is not None and not isinstance(raw_uid, bool):
+        try:
+            sender_id = int(raw_uid)
+        except (TypeError, ValueError):
+            sender_id = None
+
+    if owner_user_ids:
+        if sender_id is None or sender_id not in owner_user_ids:
+            return False
+
+    chat = msg.get("chat")
+    if not isinstance(chat, dict):
+        return False
+    chat_id_str = str(chat.get("id")) if chat.get("id") is not None else ""
+    chat_type = str(chat.get("type") or "").strip().lower()
+
+    if chat_id_str == allowed_chat:
+        return True
+    if chat_type == "private" and owner_user_ids and sender_id in owner_user_ids:
+        return True
+    return False
+
+
+def is_addressed_to_ceo(
+    msg: Any,
+    bot_username: str,
+    bot_id: Optional[int],
+) -> bool:
+    """判断消息是否明确指向 CEO 机器人（私聊 / 回复机器人 / @mention / 命令前缀）。"""
+    if not isinstance(msg, dict):
+        return False
+    chat_type = str((msg.get("chat") or {}).get("type") or "").strip().lower()
+    if chat_type == "private":
+        return True
+
+    rtm = msg.get("reply_to_message")
+    if isinstance(rtm, dict) and bot_id is not None:
+        rtm_from = rtm.get("from")
+        if isinstance(rtm_from, dict) and rtm_from.get("id") == bot_id:
+            return True
+
+    text = _msg_text(msg)
+    if not text:
+        return False
+    uname = str(bot_username or "").strip().lstrip("@")
+    uname_low = uname.lower()
+
+    entities = msg.get("entities") if msg.get("text") else msg.get("caption_entities")
+    if isinstance(entities, list) and uname_low:
+        for ent in entities:
+            if not isinstance(ent, dict) or ent.get("type") != "mention":
+                continue
+            try:
+                off = int(ent.get("offset", 0) or 0)
+                length = int(ent.get("length", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if text[off:off + length].lower() == f"@{uname_low}":
+                return True
+
+    if uname_low and f"@{uname_low}" in text.lower():
+        return True
+
+    m = _CMD_PREFIX_RE.match(text)
+    if m:
+        cmd_bot = m.group(1)
+        if not cmd_bot:
+            return True
+        if uname_low and cmd_bot.lower() == uname_low:
+            return True
+    return False
+
+
+def strip_addressing(text: str, bot_username: str) -> str:
+    """清理前导 `/ceo(@bot)` 与 `@bot_username` 提及，不破坏正文与其它指令。"""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    uname = str(bot_username or "").strip().lstrip("@")
+    if uname:
+        s = re.sub(
+            rf"^/ceo(?:@{re.escape(uname)})?(?=\s|$)",
+            "",
+            s,
+            count=1,
+            flags=re.IGNORECASE,
+        ).strip()
+        s = re.sub(
+            rf"@{re.escape(uname)}(?![A-Za-z0-9_])",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        )
+    else:
+        s = re.sub(r"^/ceo(?=\s|$)", "", s, count=1, flags=re.IGNORECASE).strip()
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+# ---------------------------------------------------------------------------
+# 只读实时上下文采集（绝不修改 state/state.json）
+# ---------------------------------------------------------------------------
+def _safe_section(fn, label: str, errors: Dict[str, str], default: Any) -> Any:
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        errors[label] = f"{type(e).__name__}: {_sanitize_token_text(e)}"
+        return default
+
+
+def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """只读汇总当前系统实时观测面，单节失败独立降级留痕。"""
+    p = paths or {}
+    ev_dir = Path(p.get("evolution_dir") or _d_evolution())
+    errors: Dict[str, str] = {}
+
+    raw_state = _safe_section(state.load, "state", errors, {})
+    if not isinstance(raw_state, dict):
+        raw_state = {}
+    state_summary = {
+        "cycle": raw_state.get("cycle"),
+        "generation": raw_state.get("generation"),
+        "validated_count": raw_state.get("validated_count"),
+        "population_size": len(raw_state.get("population") or []),
+        "node": raw_state.get("node"),
+    }
+
+    st = _safe_section(lambda: stats.collect(raw_state), "stats", errors, {})
+    if not isinstance(st, dict):
+        st = {}
+    w24 = st.get("window_24h") if isinstance(st.get("window_24h"), dict) else {}
+    fg = st.get("final_gate") if isinstance(st.get("final_gate"), dict) else {}
+    cp = st.get("cost_period") if isinstance(st.get("cost_period"), dict) else {}
+    cp_cost = cp.get("cost") if isinstance(cp.get("cost"), dict) else {}
+
+    stats_summary = {
+        "window_24h": {
+            "cycles_tested": w24.get("cycles_tested"),
+            "candidates": w24.get("candidates"),
+            "by_verdict": w24.get("by_verdict"),
+            "control_reasons": w24.get("control_reasons"),
+            "active_stagnation": w24.get("active_stagnation"),
+        },
+        "final_gate": {
+            "recent_rejections": fg.get("recent_rejections"),
+            "control_to_gate_gap": fg.get("control_to_gate_gap"),
+        },
+        "cost_period": {
+            "window": cp.get("window"),
+            "window_end": cp.get("window_end"),
+            "available": cp.get("available"),
+            "calls": cp.get("calls"),
+            "total_tokens": cp.get("total_tokens"),
+            "cache_hit_pct": cp.get("cache_hit_pct"),
+            "usd": cp_cost.get("usd"),
+            "off_peak_usd": cp_cost.get("off_peak_usd"),
+            "cache_saved_usd": cp_cost.get("cache_saved_usd"),
+            "cost": cp_cost,
+        },
+        "research_output_summary": st.get("research_output_summary"),
+        "trials_daily_summary": st.get("trials_daily_summary"),
+        "llm_health_summary": st.get("llm_health_summary"),
+    }
+
+    def _read_ladder() -> Dict[str, Any]:
+        ls = relax_ladder.load_state()
+        snap = ls.get("dsr_p99_snapshot") if isinstance(ls.get("dsr_p99_snapshot"), dict) else {}
+        return {
+            "level": ls.get("level"),
+            "terminal": ls.get("terminal"),
+            "since_cycle": ls.get("since_cycle"),
+            "last_relax_cycle": ls.get("last_relax_cycle"),
+            "dsr_p99": snap.get("p99"),
+            "ladder_5_approved": board_request.is_approved("LADDER_5"),
+        }
+
+    ladder_summary = _safe_section(_read_ladder, "relax_ladder", errors, {})
+
+    def _read_pending_board() -> List[Dict[str, Any]]:
+        rows = board_request.pending()
+        return [
+            {
+                "id": r.get("id"),
+                "item": r.get("item"),
+                "from_value": r.get("from_value"),
+                "to_value": r.get("to_value"),
+                "reason": r.get("reason"),
+                "expires_at": r.get("expires_at"),
+            }
+            for r in rows
+            if isinstance(r, dict)
+        ]
+
+    pending_board = _safe_section(_read_pending_board, "board_pending", errors, [])
+
+    def _read_zone_proposals() -> List[Dict[str, Any]]:
+        zp_file = Path(p.get("zone_proposals_file") or (ev_dir / "zone_proposals.json"))
+        d = state.read_json(zp_file, {})
+        ps = d.get("proposals") if isinstance(d, dict) else []
+        if not isinstance(ps, list):
+            return []
+        return [row for row in ps if isinstance(row, dict) and row.get("status") == "pending"]
+
+    def _read_active_hotfixes() -> List[Dict[str, Any]]:
+        hf_file = Path(p.get("hotfix_file") or (ev_dir / "audit_hotfixes.json"))
+        recs = state.read_json(hf_file, [])
+        if not isinstance(recs, list):
+            return []
+        return [
+            {
+                "id": r.get("id"),
+                "status": r.get("status"),
+                "severity": r.get("severity"),
+                "task": str(r.get("task") or "")[:160],
+                "allowed_files": r.get("allowed_files"),
+            }
+            for r in recs
+            if isinstance(r, dict) and r.get("status") in ("pending", "in_progress")
+        ]
+
+    def _read_ceo_review_brief() -> Dict[str, Any]:
+        rv_file = Path(p.get("ceo_review_file") or (ev_dir / "ceo_review_latest.json"))
+        d = state.read_json(rv_file, {})
+        if not isinstance(d, dict):
+            return {}
+        return {
+            "reviewed_at": d.get("reviewed_at"),
+            "assessment": d.get("assessment"),
+        }
+
+    return {
+        "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "state": state_summary,
+        "stats": stats_summary,
+        "relax_ladder": ladder_summary,
+        "pending_board_requests": pending_board,
+        "pending_zone_proposals": _safe_section(_read_zone_proposals, "zone_proposals", errors, []),
+        "active_hotfixes": _safe_section(_read_active_hotfixes, "active_hotfixes", errors, []),
+        "ceo_review_latest": _safe_section(_read_ceo_review_brief, "ceo_review_latest", errors, {}),
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 确定性动作执行器
+# ---------------------------------------------------------------------------
+def _match_pending_request(
+    pending: List[Dict[str, Any]],
+    req_id: str,
+    item: str,
+    reply_to_text: str,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """按确定性优先级匹配待批董事会申请，多条歧义时拒绝猜测。"""
+    if not pending:
+        return None, "empty"
+
+    rid = str(req_id or "").strip()
+    itm = str(item or "").strip().lower()
+
+    if rid:
+        exact = [p for p in pending if str(p.get("id") or "").strip() == rid]
+        if len(exact) == 1:
+            return exact[0], "req_id"
+
+    if itm:
+        by_item = [p for p in pending if str(p.get("item") or "").strip().lower() == itm]
+        if len(by_item) == 1:
+            return by_item[0], "item"
+        if len(by_item) > 1:
+            return None, "ambiguous"
+
+    if reply_to_text and not rid and not itm:
+        rt_matches: List[Dict[str, Any]] = []
+        for p in pending:
+            pid = str(p.get("id") or "").strip()
+            pitem = str(p.get("item") or "").strip()
+            hit_id = bool(pid and pid in reply_to_text)
+            hit_item = bool(
+                pitem
+                and re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(pitem)}(?![A-Za-z0-9_])",
+                    reply_to_text,
+                    re.IGNORECASE,
+                )
+            )
+            if hit_id or hit_item:
+                rt_matches.append(p)
+        if len(rt_matches) == 1:
+            return rt_matches[0], "reply_to_text"
+        if len(rt_matches) > 1:
+            return None, "ambiguous"
+
+    if not rid and not itm and len(pending) == 1:
+        return pending[0], "single_pending"
+
+    if (rid or itm) and len(pending) == 1:
+        return None, "mismatch"
+
+    return None, "ambiguous"
+
+
+def _format_pending_choices(pending: List[Dict[str, Any]]) -> str:
+    lines = []
+    for p in pending[:10]:
+        lines.append(f"- [{p.get('id')}] {p.get('item')}: {str(p.get('reason') or '')[:80]}")
+    return "\n".join(lines)
+
+
+def execute_actions(
+    actions: List[Dict[str, Any]],
+    reply_to_text: str = "",
+    sender_label: str = "",
+    cycle: Optional[int] = None,
+    pending_list: Optional[List[Dict[str, Any]]] = None,
+    paths: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """执行 CEO 动作列表，返回 `(receipts, audit_records)`。"""
+    p = paths or {}
+    ev_dir = Path(p.get("evolution_dir") or _d_evolution())
+    st_dir = Path(p.get("strategies_dir") or _d_strategies())
+    hotfix_file = Path(p.get("hotfix_file") or (ev_dir / "audit_hotfixes.json"))
+    user_tasks_file = Path(p.get("user_tasks_file") or (st_dir / "user_tasks.json"))
+
+    receipts: List[str] = []
+    audits: List[Dict[str, Any]] = []
+    actor = f"tg_board:{sender_label or 'unknown'}"
+
+    for idx, act in enumerate(actions or [], 1):
+        if not isinstance(act, dict):
+            continue
+        atype = str(act.get("type") or "").strip()
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S")
+
+        if atype in ("board_approve", "board_reject"):
+            live_pending = list(pending_list) if pending_list is not None else board_request.pending()
+            req_id = str(act.get("req_id") or "").strip()
+            item = str(act.get("item") or "").strip()
+            target, reason = _match_pending_request(live_pending, req_id, item, reply_to_text)
+
+            if reason == "empty":
+                msg = "⚠️ 当前没有待审批的董事会申请（pending=0），未执行批复。"
+                receipts.append(msg)
+                audits.append({"at": ts_str, "type": atype, "ok": False, "reason": "empty", "actor": actor})
+                continue
+            if target is None:
+                choices = _format_pending_choices(live_pending)
+                if reason == "mismatch":
+                    msg = f"⚠️ 指定的申请（req_id={req_id or '-'}, item={item or '-'}）与当前待批条目不匹配，请确认：\n{choices}"
+                else:
+                    msg = f"⚠️ 当前有多条待审批董事会申请，无法确定批复目标，请指明 req_id 或 item：\n{choices}"
+                receipts.append(msg)
+                audits.append({"at": ts_str, "type": atype, "ok": False, "reason": reason, "actor": actor})
+                continue
+
+            tid = str(target.get("id") or "")
+            titem = str(target.get("item") or "")
+            if atype == "board_approve":
+                ok = bool(board_request.approve(tid, by=actor))
+                if ok:
+                    receipts.append(f"✅ 已批准董事会申请 [{tid}] ({titem})")
+                else:
+                    receipts.append(f"⚠️ 批准董事会申请失败 [{tid}] ({titem})，可能已处理或过期。")
+                audits.append({"at": ts_str, "type": atype, "req_id": tid, "item": titem, "ok": ok, "actor": actor})
+            else:
+                note = str(act.get("note") or "").strip()
+                ok = bool(board_request.reject(tid, by=actor, note=note))
+                if ok:
+                    note_s = f"（备注: {note[:80]}）" if note else ""
+                    receipts.append(f"🛑 已驳回董事会申请 [{tid}] ({titem}){note_s}")
+                else:
+                    receipts.append(f"⚠️ 驳回董事会申请失败 [{tid}] ({titem})，可能已处理或过期。")
+                audits.append({"at": ts_str, "type": atype, "req_id": tid, "item": titem, "note": note[:120], "ok": ok, "actor": actor})
+
+        elif atype == "dispatch_self_improve":
+            task = str(act.get("task") or "").strip()
+            if not task:
+                receipts.append("⚠️ 修复任务描述为空，未下发 self_improve。")
+                audits.append({"at": ts_str, "type": atype, "ok": False, "reason": "empty_task", "actor": actor})
+                continue
+            files_hint = str(act.get("files_hint") or "").strip()
+            severity = str(act.get("severity") or "P1").strip().upper()
+            if severity not in ("P0", "P1", "P2"):
+                severity = "P1"
+
+            cid = f"{time.strftime('%Y%m%d-%H%M%S')}-{idx}"
+            order_id = f"TG-{cid}"
+            rels = ceo_review._extract_rel_py_files({"task": task, "files_hint": files_hint})
+            blocked = [r for r in rels if guard.is_forbidden(r) or not self_improve_scope_check(r)[0]]
+            if blocked:
+                why_msg = f"[TG-{cid}] {task}"[:400]
+                for r in blocked:
+                    guard.record_zone_proposal(r, why_msg, cycle=cycle)
+                receipts.append(
+                    f"🚧 [{order_id}] 涉及禁区/越权文件 ({', '.join(blocked)})，"
+                    f"self_improve 无权修改，已转入 zone_proposals.json 待审批。"
+                )
+                audits.append({
+                    "at": ts_str,
+                    "type": atype,
+                    "id": order_id,
+                    "blocked_files": blocked,
+                    "ok": False,
+                    "routed_to": "zone_proposals",
+                    "actor": actor,
+                })
+                continue
+
+            recs = state.read_json(hotfix_file, [])
+            if not isinstance(recs, list):
+                recs = []
+            rec = {
+                "id": order_id,
+                "task": task[:1500],
+                "severity": severity,
+                "files_hint": files_hint[:300],
+                "allowed_files": rels,
+                "source": "tg_board_ceo",
+                "status": "pending",
+                "requested_by": sender_label,
+                "created_at": ts_str,
+                "created_cycle": cycle,
+            }
+            recs.append(rec)
+            hotfix_file.parent.mkdir(parents=True, exist_ok=True)
+            state.write_json_atomic(hotfix_file, recs)
+            receipts.append(f"🔧 已派发 self_improve 修复单 [{order_id}] ({severity}): {task[:120]}")
+            audits.append({
+                "at": ts_str,
+                "type": atype,
+                "id": order_id,
+                "allowed_files": rels,
+                "ok": True,
+                "actor": actor,
+            })
+
+        elif atype == "dispatch_user_task":
+            task = str(act.get("task") or "").strip()
+            directive = str(act.get("directive") or "").strip()
+            if not task and directive != "pause_param_search":
+                receipts.append("⚠️ 研究任务内容为空，未写入 user_tasks.json。")
+                audits.append({"at": ts_str, "type": atype, "ok": False, "reason": "empty_task", "actor": actor})
+                continue
+            tasks = state.read_json(user_tasks_file, [])
+            if not isinstance(tasks, list):
+                tasks = []
+            entry: Dict[str, Any] = {
+                "task": task or directive,
+                "source": "tg_board_ceo",
+                "requested_by": sender_label,
+                "created_at": ts_str,
+            }
+            if directive == "pause_param_search":
+                entry["directive"] = "pause_param_search"
+                try:
+                    entry["days"] = float(act.get("days", 7) or 7)
+                except (TypeError, ValueError):
+                    entry["days"] = 7.0
+            elif directive:
+                entry["directive"] = directive
+            tasks.append(entry)
+            user_tasks_file.parent.mkdir(parents=True, exist_ok=True)
+            state.write_json_atomic(user_tasks_file, tasks)
+            receipts.append(f"📌 已写入 user_tasks.json（主循环下轮消费）: {entry['task'][:120]}")
+            audits.append({
+                "at": ts_str,
+                "type": atype,
+                "directive": directive,
+                "ok": True,
+                "actor": actor,
+            })
+
+        else:
+            receipts.append(f"⚠️ 忽略未知动作类型: {atype or '(empty)'}")
+            audits.append({"at": ts_str, "type": atype, "ok": False, "reason": "unknown_type", "actor": actor})
+
+    return receipts, audits
+
+
+# ---------------------------------------------------------------------------
+# CEO LLM 推理与容灾回复
+# ---------------------------------------------------------------------------
+def _build_ceo_prompt(
+    user_text: str,
+    live_ctx: Dict[str, Any],
+    reply_to_text: str,
+    recent_turns: List[Dict[str, Any]],
+) -> str:
+    ctx_json = json.dumps(live_ctx, ensure_ascii=False, default=str)[:7500]
+    turns_json = json.dumps(recent_turns[-4:], ensure_ascii=False, default=str)[:1800]
+    reply_ctx = reply_to_text[:600] if reply_to_text else ""
+
+    return (
+        "你是本量化研究系统的 CEO，正在 Telegram 董事会群内与老板（董事会）实时对话并按授权执行指令。\n"
+        "【严厉口径与反编造纪律】\n"
+        "1. 只能引用下方「实时系统事实」中明确出现的数字、状态与条目，严禁猜测或编造任何数据。\n"
+        "2. 严格区分口径：\n"
+        "   - window_24h（control 邻点稳健性对照）!= final_gate（终审门：锁定集/DSR/频次/成本安全轨）；\n"
+        "   - window_24h（滚动24h）!= cost_period（上一个完整日报周期 08:00->08:00）!= "
+        "trials_daily_summary/research_output_summary（近30天）!= llm_health_summary（进程启动以来）；\n"
+        "   - 算力账按 DeepSeek 官方 API 定价折算（usd 峰值 / off_peak_usd 错峰半价 / cache_saved_usd 缓存命中节省），"
+        "实付为订阅月费，不可混为一谈；\n"
+        "   - 21 个禁区文件对 self_improve 绝对只读，不可越权承诺直接改禁区。\n"
+        "3. 中文大白话直接回答重点，不写官话套话。\n\n"
+        "【动作触发约束】\n"
+        "- 仅当老板明确下达「批准/驳回董事会申请、派发代码修复、下发研究任务或暂停参数搜索」指令时，"
+        "才在 actions 中放入动作；普通问答、状态询问、分析讨论必须设 \"actions\": []！\n"
+        "- 允许的 4 种 action schema：\n"
+        '  1) {"type": "board_approve", "req_id": "...", "item": "..."}\n'
+        '  2) {"type": "board_reject", "req_id": "...", "item": "...", "note": "..."}\n'
+        '  3) {"type": "dispatch_self_improve", "task": "...", "files_hint": "...", "severity": "P0|P1|P2"}\n'
+        '  4) {"type": "dispatch_user_task", "task": "...", "directive": "..."}\n\n'
+        f"【实时系统事实】\n{ctx_json}\n\n"
+        + (f"【老板回复的原消息（最多600字）】\n{reply_ctx}\n\n" if reply_ctx else "")
+        + f"【近期对话（最多4轮）】\n{turns_json}\n\n"
+        f"【老板当前消息】\n{user_text}\n\n"
+        '严格只输出 JSON：{"reply": "给老板的回复正文", "actions": []}'
+    )
+
+
+def _fallback_reply(ctx: Dict[str, Any], err: Exception) -> str:
+    st = ctx.get("state") or {}
+    rl = ctx.get("relax_ladder") or {}
+    pending = ctx.get("pending_board_requests") or []
+    pending_str = (
+        ", ".join(f"[{p.get('id')}]{p.get('item')}" for p in pending[:5])
+        if pending else "无"
+    )
+    return (
+        f"⚠️ CEO 模型暂时不可用（{type(err).__name__}: {_sanitize_token_text(err)[:160]}），先汇报实时运行水位：\n"
+        f"- 轮次/代际: cycle={st.get('cycle')} gen={st.get('generation')} node={st.get('node')}\n"
+        f"- 产出/种群: validated={st.get('validated_count')} pop={st.get('population_size')}\n"
+        f"- 放宽阶梯: level={rl.get('level')} terminal={rl.get('terminal')} LADDER_5={rl.get('ladder_5_approved')}\n"
+        f"- 待批董事会申请({len(pending)}): {pending_str}\n"
+        f"如需直接执行批复，请稍后重试或明确回复对应 req_id。"
+    )
+
+
+def handle_message(
+    user_text: str,
+    reply_to_text: str = "",
+    sender_label: str = "",
+    bridge_state: Optional[Dict[str, Any]] = None,
+    paths: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """处理单条老板消息：采集上下文 -> 调 CEO LLM -> 确定性执行动作 -> 更新会话记忆。"""
+    bstate = bridge_state if isinstance(bridge_state, dict) else _default_bridge_state()
+    turns = bstate.setdefault("recent_turns", [])
+    audit_log = bstate.setdefault("action_audit", [])
+
+    live_ctx = collect_live_context(paths=paths)
+    cycle = (live_ctx.get("state") or {}).get("cycle")
+    prompt = _build_ceo_prompt(user_text, live_ctx, reply_to_text, turns)
+
+    fallback_used = False
+    actions: List[Dict[str, Any]] = []
+    receipts: List[str] = []
+    audits: List[Dict[str, Any]] = []
+
+    try:
+        res = llm.chat_json(
+            [{"role": "user", "content": prompt}],
+            max_tokens=1400,
+            tier="supervisor",
+            reasoning="brief",
+        )
+        if not isinstance(res, dict):
+            raise ValueError(f"CEO 返回非 dict: {type(res).__name__}")
+        reply = str(res.get("reply") or "").strip()
+        raw_actions = res.get("actions")
+        if isinstance(raw_actions, list):
+            actions = [a for a in raw_actions if isinstance(a, dict)]
+        if not reply:
+            reply = "收到，已完成处理。" if actions else "已收到指令，但未生成有效文本回复。"
+    except Exception as e:  # noqa: BLE001
+        fallback_used = True
+        log.warning("CEO 推理调用失败，启用实时水位降级回复: %s", _sanitize_token_text(e))
+        reply = _fallback_reply(live_ctx, e)
+
+    if actions:
+        receipts, audits = execute_actions(
+            actions,
+            reply_to_text=reply_to_text,
+            sender_label=sender_label,
+            cycle=cycle,
+            pending_list=None,
+            paths=paths,
+        )
+        if receipts:
+            reply = f"{reply}\n\n" + "\n".join(receipts)
+
+    turns.append({
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "user": str(user_text)[:300],
+        "reply": reply[:500],
+    })
+    bstate["recent_turns"] = turns[-MAX_RECENT_TURNS:]
+    if audits:
+        audit_log.extend(audits)
+        bstate["action_audit"] = audit_log[-MAX_ACTION_AUDIT:]
+
+    return {
+        "reply": reply,
+        "actions": actions,
+        "receipts": receipts,
+        "audit": audits,
+        "fallback": fallback_used,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 长轮询主循环
+# ---------------------------------------------------------------------------
+def _sender_label(msg: Dict[str, Any]) -> str:
+    sender = msg.get("from") or {}
+    uname = str(sender.get("username") or "").strip()
+    first = str(sender.get("first_name") or "").strip()
+    uid = sender.get("id")
+    name = f"@{uname}" if uname else (first or "owner")
+    return f"{name}({uid})" if uid is not None else name
+
+
+def poll_once(
+    bridge_state: Dict[str, Any],
+    bot_id: Optional[int],
+    bot_username: str,
+    allowed_chat_id: Optional[str] = None,
+    owner_user_ids: Optional[Set[int]] = None,
+    timeout: int = DEFAULT_POLL_TIMEOUT_S,
+    now: Optional[float] = None,
+    state_path: Optional[Path] = None,
+    paths: Optional[Dict[str, Any]] = None,
+) -> int:
+    """执行一次 Telegram getUpdates 轮询与消息处理，返回实际回复的消息条数。"""
+    allowed_chat = _chat_id() if allowed_chat_id is None else str(allowed_chat_id).strip()
+    owners = _owner_user_ids() if owner_user_ids is None else set(owner_user_ids)
+
+    params: Dict[str, Any] = {
+        "timeout": int(timeout),
+        "allowed_updates": ["message"],
+    }
+    last_uid = bridge_state.get("last_update_id")
+    if last_uid is not None:
+        params["offset"] = int(last_uid) + 1
+
+    resp = _tg_api("getUpdates", params, timeout=max(10, int(timeout) + 10))
+    updates = resp.get("result") or []
+    if not isinstance(updates, list) or not updates:
+        return 0
+
+    replied = 0
+    uid_changed = False
+    for upd in updates:
+        if not isinstance(upd, dict) or upd.get("update_id") is None:
+            continue
+        if isinstance(upd["update_id"], bool):
+            continue
+        uid = int(upd["update_id"])
+        prev_uid = bridge_state.get("last_update_id")
+        if prev_uid is None or uid > int(prev_uid):
+            bridge_state["last_update_id"] = uid
+            uid_changed = True
+
+        msg = upd.get("message")
+        if not isinstance(msg, dict):
+            continue
+
+        now_ts = time.time() if now is None else float(now)
+        msg_date = msg.get("date")
+        if msg_date is not None and not isinstance(msg_date, bool):
+            try:
+                if (now_ts - float(msg_date)) > MAX_MESSAGE_AGE_S:
+                    log.info("跳过过期消息 update_id=%d age=%.0fs", uid, now_ts - float(msg_date))
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        if not is_authorized_message(msg, allowed_chat, owners):
+            continue
+        if not is_addressed_to_ceo(msg, bot_username, bot_id):
+            continue
+
+        raw_text = _msg_text(msg)
+        if not raw_text:
+            continue
+        clean_text = strip_addressing(raw_text, bot_username)
+        if not clean_text:
+            clean_text = "请汇报当前系统状态与待处理事项"
+
+        rtm = msg.get("reply_to_message")
+        reply_to_text = _msg_text(rtm)[:600] if isinstance(rtm, dict) else ""
+        chat_id = (msg.get("chat") or {}).get("id")
+        msg_id = msg.get("message_id")
+        if chat_id is None:
+            continue
+
+        _send_typing(chat_id)
+        out = handle_message(
+            clean_text,
+            reply_to_text=reply_to_text,
+            sender_label=_sender_label(msg),
+            bridge_state=bridge_state,
+            paths=paths,
+        )
+        _send_reply(chat_id, out["reply"], reply_to_message_id=msg_id)
+        _save_bridge_state(bridge_state, path=state_path)
+        uid_changed = False
+        replied += 1
+
+    if uid_changed:
+        _save_bridge_state(bridge_state, path=state_path)
+    return replied
+
+
+def run_forever() -> int:
+    """常驻长轮询入口（systemd trading-tg-ceo.service）。"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    notify.load_env()
+    if not _bot_token() or not _chat_id():
+        log.error("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID，拒绝启动（fail-closed）")
+        return 1
+
+    running = True
+
+    def _on_signal(signum, _frame):
+        nonlocal running
+        log.info("收到退出信号 %s，准备优雅停机", signum)
+        running = False
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    bridge_state = _load_bridge_state()
+    bot_id: Optional[int] = None
+    bot_username = os.environ.get("TG_BOT_USERNAME", "").strip().lstrip("@")
+    backoff = 2
+
+    while running:
+        try:
+            bot_id, bot_username = _get_bot_identity()
+            break
+        except Exception as e:  # noqa: BLE001
+            log.warning("启动获取机器人身份失败，%ds 后重试: %s", backoff, _sanitize_token_text(e))
+            for _ in range(backoff * 2):
+                if not running:
+                    return 0
+                time.sleep(0.5)
+            backoff = min(30, backoff * 2)
+
+    if not running:
+        return 0
+
+    if bridge_state.get("last_update_id") is None:
+        try:
+            drained_id = _drain_backlog_once()
+            if drained_id is not None:
+                bridge_state["last_update_id"] = drained_id
+                _save_bridge_state(bridge_state)
+                log.info("首次启动排空历史消息积压至 update_id=%d", drained_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("启动排空历史积压失败(继续运行): %s", _sanitize_token_text(e))
+
+    log.info("Telegram CEO 桥接启动完成: bot_id=%s username=@%s", bot_id, bot_username or "?")
+    backoff = 2
+    while running:
+        try:
+            poll_once(bridge_state, bot_id, bot_username)
+            backoff = 2
+        except Exception as e:  # noqa: BLE001
+            log.warning("长轮询异常，%ds 后退避重试: %s", backoff, _sanitize_token_text(e))
+            for _ in range(backoff * 2):
+                if not running:
+                    break
+                time.sleep(0.5)
+            backoff = min(30, backoff * 2)
+
+    log.info("Telegram CEO 桥接已停止")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_forever())

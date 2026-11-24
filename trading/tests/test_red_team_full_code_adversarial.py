@@ -1152,7 +1152,9 @@ class TestD006PureStdlib(unittest.TestCase):
             # D134 T7：五通道适配器 —— 第一方纯标准库模块，由 learn/ceo_review/strategy/main
             #   的 shadow_enabled() 分支惰性导入；非标准库导入仅 config/ticket_store（均在册）。
             #   同样按「引入即登记」补登。
-            "tickets_adapters"}
+            "tickets_adapters",
+            # D-141：Telegram 董事会 <-> CEO 对话桥（纯标准库实现；非标准库导入仅既有第一方模块）。
+            "tg_ceo_bridge"}
 
     def _collect_imports(self):
         bad = []
