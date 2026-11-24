@@ -393,23 +393,175 @@ def _is_likely_overfitted(r: Dict[str, Any]) -> bool:
     return False
 
 
+def _safe_float(v: Any) -> Optional[float]:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if x != x or x in (float("inf"), float("-inf")):
+        return None
+    return x
+
+
+def _compact_params_summary(params: Any, max_len: int = 120) -> str:
+    """将嵌套 params 压缩为短摘要，避免 200 行原始参数字典撑爆 analyze prompt。"""
+    if not isinstance(params, dict) or not params:
+        return ""
+    parts: List[str] = []
+    factors = params.get("factors")
+    if isinstance(factors, list) and factors:
+        f_strs: List[str] = []
+        for f in factors[:4]:
+            if isinstance(f, dict):
+                fname = str(f.get("name") or "?").split("@")[0][:24]
+                w = _safe_float(f.get("weight"))
+                d = f.get("direction")
+                d_mark = "+" if d in (1, "1", "+1") else ("-" if d in (-1, "-1") else "")
+                if w is not None:
+                    f_strs.append(f"{d_mark}{fname}:{w:.2f}")
+                else:
+                    f_strs.append(f"{d_mark}{fname}")
+            else:
+                f_strs.append(str(f)[:24])
+        if len(factors) > 4:
+            f_strs.append(f"+{len(factors) - 4}")
+        parts.append("F=[" + ",".join(f_strs) + "]")
+    for k in ("state_gate", "consensus_q", "sl", "tp", "trail"):
+        v = params.get(k)
+        if v is None or v == "":
+            continue
+        if isinstance(v, float):
+            parts.append(f"{k}={v:.3g}")
+        else:
+            parts.append(f"{k}={str(v)[:18]}")
+    if not parts:
+        for k in sorted(params.keys()):
+            v = params[k]
+            if isinstance(v, (dict, list)):
+                parts.append(f"{k}=<{len(v)}>")
+            elif isinstance(v, float):
+                parts.append(f"{k}={v:.3g}")
+            else:
+                parts.append(f"{k}={str(v)[:18]}")
+            if len(parts) >= 5:
+                break
+    out = " ".join(parts)
+    if len(out) > max_len:
+        return out[:max_len - 3] + "..."
+    return out
+
+
+def _sharpe_sort_key(r: Dict[str, Any]) -> Tuple[float, float, float]:
+    s = _safe_float(r.get("oos_sharpe"))
+    if s is None:
+        s = _safe_float(r.get("excess_sharpe"))
+    if s is None:
+        s = _safe_float(r.get("sharpe"))
+    pf = _safe_float(r.get("profit_factor"))
+    wr = _safe_float(r.get("win_rate"))
+    return (s if s is not None else -1e9, pf if pf is not None else 0.0, wr if wr is not None else 0.0)
+
+
+def _fmt_num(v: Any, spec: str = ".2f", default: str = "-") -> str:
+    x = _safe_float(v)
+    return format(x, spec) if x is not None else default
+
+
 def _stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     ok = [r for r in rows if "error" not in r]
     if not ok:
         return {}
     by_template: Dict[str, List[Dict[str, Any]]] = {}
+    by_sym_tf: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for r in ok:
         by_template.setdefault(r.get("template", "factor_combo"), []).append(r)
+        by_sym_tf.setdefault(
+            (str(r.get("symbol") or "BTCUSDT"), str(r.get("tf") or "15m")), []
+        ).append(r)
+
     dynamic_lines: List[str] = []
     se_summary = _state_edge_summary(ok)
+
+    # (a) 模板级聚合统计
     for t, rs in sorted(by_template.items()):
-        dynamic_lines.append(f"{t}: n={len(rs)} " +
-                             "; ".join(f"{x.get('symbol', 'BTCUSDT')}@{x.get('tf', '15m')}{x.get('params')}→"
-                                        f"胜率{x.get('win_rate', 0):.0%} 盈亏比{x.get('profit_factor', 0)}"
-                                        f" 回撤{x.get('max_drawdown', 0):.0%} OOS_S{x.get('oos_sharpe')}"
-                                        f" 基准S{x.get('bh_sharpe')} 超额S{x.get('excess_sharpe')}"
-                                        f" 单笔最差{x.get('worst_trade')}"
-                                        for x in rs))
+        oos_vals = sorted(v for v in (_safe_float(x.get("oos_sharpe")) for x in rs) if v is not None)
+        if not oos_vals:
+            oos_vals = sorted(v for v in (_safe_float(x.get("sharpe")) for x in rs) if v is not None)
+        pos_oos = sum(1 for v in oos_vals if v > 0)
+        pass_cnt = sum(
+            1 for x in rs
+            if x.get("passed") or (
+                (_safe_float(x.get("oos_sharpe")) or 0.0) > 0
+                and (_safe_float(x.get("profit_factor")) or 0.0) >= 1.5
+            )
+        )
+        med_s = oos_vals[len(oos_vals) // 2] if oos_vals else 0.0
+        best_s = oos_vals[-1] if oos_vals else 0.0
+        worst_s = oos_vals[0] if oos_vals else 0.0
+        pf_vals = [v for v in (_safe_float(x.get("profit_factor")) for x in rs) if v is not None]
+        wr_vals = [v for v in (_safe_float(x.get("win_rate")) for x in rs) if v is not None]
+        dd_vals = [v for v in (_safe_float(x.get("max_drawdown")) for x in rs) if v is not None]
+        avg_pf = (sum(pf_vals) / len(pf_vals)) if pf_vals else 0.0
+        best_pf = max(pf_vals) if pf_vals else 0.0
+        avg_wr = (sum(wr_vals) / len(wr_vals)) if wr_vals else 0.0
+        max_dd = max(dd_vals) if dd_vals else 0.0
+        dynamic_lines.append(
+            f"[模板汇总 {t}] n={len(rs)} 正OOS={pos_oos}/{len(rs)} 达标候选={pass_cnt} "
+            f"OOS_S(中位={med_s:.2f}/最佳={best_s:.2f}/最差={worst_s:.2f}) "
+            f"胜率均值={avg_wr:.0%} PF均值={avg_pf:.2f}(最佳{best_pf:.2f}) 最大回撤={max_dd:.0%}"
+        )
+
+    # (b) 标的@周期精简聚合（按最佳 OOS Sharpe 排序，最多列前 10 组）
+    sym_tf_items = []
+    for (sym, tf), rs in by_sym_tf.items():
+        oos_vals = [v for v in (_safe_float(x.get("oos_sharpe")) for x in rs) if v is not None]
+        if not oos_vals:
+            oos_vals = [v for v in (_safe_float(x.get("sharpe")) for x in rs) if v is not None]
+        best_s = max(oos_vals) if oos_vals else -1e9
+        pos_oos = sum(1 for v in oos_vals if v > 0)
+        pf_vals = [v for v in (_safe_float(x.get("profit_factor")) for x in rs) if v is not None]
+        avg_pf = (sum(pf_vals) / len(pf_vals)) if pf_vals else 0.0
+        sym_tf_items.append((best_s, len(rs), sym, tf, pos_oos, avg_pf))
+    sym_tf_items.sort(key=lambda item: (-item[0], -item[1], item[2], item[3]))
+    if sym_tf_items:
+        top_st = sym_tf_items[:10]
+        st_strs = [
+            f"{sym}@{tf}(n={cnt},正OOS={pos},最佳S={best_s if best_s > -1e8 else 0.0:.2f},PF均={avg_pf:.2f})"
+            for best_s, cnt, sym, tf, pos, avg_pf in top_st
+        ]
+        suffix = f" ...共{len(sym_tf_items)}组" if len(sym_tf_items) > len(top_st) else ""
+        dynamic_lines.append("[标的周期汇总] " + "; ".join(st_strs) + suffix)
+
+    # (c) 有界代表样本：Top 15 + 尾部 Bottom 5（去重，总计 <= 20 条）
+    ranked = sorted(ok, key=_sharpe_sort_key, reverse=True)
+    top_rows = ranked[:15]
+    seen_ids = {id(r) for r in top_rows}
+    bottom_rows: List[Dict[str, Any]] = []
+    for r in reversed(ranked):
+        if id(r) not in seen_ids:
+            seen_ids.add(id(r))
+            bottom_rows.append(r)
+            if len(bottom_rows) >= 5:
+                break
+
+    def _fmt_exemplar(tag: str, x: Dict[str, Any]) -> str:
+        p_sum = _compact_params_summary(x.get("params"))
+        p_seg = f"({p_sum})" if p_sum else ""
+        return (
+            f"[{tag}] {x.get('template', 'factor_combo')}|{x.get('symbol', 'BTCUSDT')}@{x.get('tf', '15m')}"
+            f"{p_seg}→胜率{_fmt_num(x.get('win_rate'), '.0%', '0%')} "
+            f"PF={_fmt_num(x.get('profit_factor'))} 回撤={_fmt_num(x.get('max_drawdown'), '.0%', '0%')} "
+            f"OOS_S={_fmt_num(x.get('oos_sharpe'))} 超额S={_fmt_num(x.get('excess_sharpe'))} "
+            f"最差={_fmt_num(x.get('worst_trade'), '.3f')}"
+        )
+
+    for idx, x in enumerate(top_rows, 1):
+        dynamic_lines.append(_fmt_exemplar(f"Top{idx}", x))
+    for idx, x in enumerate(bottom_rows, 1):
+        dynamic_lines.append(_fmt_exemplar(f"Tail{idx}", x))
+
     dynamic_lines.extend(_state_edge_lines(se_summary))
     eval_lines = _factor_eval_summary()
 
@@ -465,13 +617,13 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
     dyn_lines = st.get("dynamic_lines") if "dynamic_lines" in st else st.get("lines", [])
 
     prompt = (
-        "你是量化回测与因子中台分析师。核心任务：分析 **BTCUSDT 单标的** 下因子评价表现与 factor_combo 组合策略成败特征。\n"
+        "你是量化回测与因子中台分析师。核心任务：分析 **Binance USDT-M 加密永续及 TradFi 永续合约多标的池** 下因子评价表现与 factor_combo / factor_consensus / factor_rank 组合策略成败特征。\n"
         "【特别审查维度（因子中台与状态依赖）】：\n"
         "1. **因子信息系数与状态依赖（State IC & Factor Efficacy）**：核实各个因子在特定市场状态 (trend_up, trend_down, vol_expand, vol_squeeze) 下的真实 edge；\n"
         "2. **因子组合协同与权重效应（Factor Synergy & Weights）**：审查 factor_combo 策略中因子加权与门限配置是否合理，是否存在多因子共振去噪效果；\n"
         "3. **状态门控有效性（State Gate Filtering）**：评估 state_gate (如 vol_squeeze 突破门控) 是否有效压低了假突破磨损并提升了盈亏比 (Payoff Ratio)；\n"
         "4. **严惩牛市Beta伪装与过拟合**：超额 Sharpe <= 0 或在震荡市失血 (Range_PF < 1.0) 的策略一律定性为 beta 伪装；\n"
-        "5. **单标的硬约束**：严格限定于 BTCUSDT 永续合约口径。\n\n"
+        "5. **多标的池约束**：覆盖 Binance USDT-M Crypto + TradFi 永续合约多标的池（兼顾跨品种泛化与单标的过拟合排查）。\n\n"
         '输出 JSON: {\"regime_notes\":[\"当前数据窗口的市场状态与特征证据\"],'
         '\"state_observations\":[\"因子与组合策略在不同市场状态下的表现归因，指出哪些具备非对称进攻性，哪些是beta伪装\"],'
         '\"overfit_risks\":[\"哪些组合疑似数据窥探或单段行情过度拟合，为什么\"],'
@@ -541,7 +693,7 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
                                    f"胜率{st.get('best', {}).get('win_rate', 0):.0%} 盈亏比{st.get('best', {}).get('profit_factor', 0)}"],
             "overfit_risks": ["样本内成绩含多重比较与参数拟合风险"],
             "entry_optimization": ["推进 factor_combo 权重邻域微调 (+-0.1) 与状态门控择优"],
-            "recommendations": ["聚焦 BTCUSDT 15m/1h 周期，加大多因子合成与波动率挤压门控实验"],
+            "recommendations": ["聚焦多标的池（Crypto + TradFi 永续）15m/1h 周期，加大多因子合成与波动率挤压门控实验"],
             "actions": [],  # D-131：降级轮不产生动作，不得凭空隔离/调整
         }
     # D-066：_meta 带失败原因。**不留痕的降级等于数据说谎而无痕迹**

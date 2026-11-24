@@ -373,6 +373,7 @@ def token_window(window: str = "report_period") -> Dict[str, Any]:
     out["calls"] = int(s.get("calls", 0) or 0)
     out["input"] = int(s.get("input", 0) or 0)
     out["output"] = int(s.get("output", 0) or 0)
+    out["cache_read"] = int(s.get("cache_read", 0) or 0)
     out["total_tokens"] = int(s.get("total_tokens", 0) or 0)
     out["window_start"] = s.get("since")
     out["window_end"] = s.get("period_end") or s.get("period_start")
@@ -381,11 +382,43 @@ def token_window(window: str = "report_period") -> Dict[str, Any]:
     for m, v in (s.get("by_model") or {}).items():
         if not isinstance(v, dict):
             continue
+        _in_m = int(v.get("input", 0) or 0)
+        _out_m = int(v.get("output", 0) or 0)
         bm[m] = {"calls": int(v.get("calls", 0) or 0),
-                 "input": int(v.get("input", 0) or 0),
-                 "output": int(v.get("output", 0) or 0),
-                 "tokens": int(v.get("input", 0) or 0) + int(v.get("output", 0) or 0)}
+                 "input": _in_m,
+                 "output": _out_m,
+                 "cache_read": int(v.get("cache_read", 0) or 0),
+                 "tokens": _in_m + _out_m}
     out["by_model"] = bm
+    # CR-2026-11-23-04：Token 合计不变量（与 VPS 5c799db 同步）
+    _declared_total = int(out["total_tokens"] or 0)
+    out["reported_total_tokens"] = _declared_total
+    _bm_tokens = sum(int(v.get("tokens", 0) or 0) for v in bm.values())
+    _io_tokens = int(out.get("input", 0) or 0) + int(out.get("output", 0) or 0)
+    if bm:
+        _canon_total = _bm_tokens
+        _canon_src = "by_model"
+    elif _io_tokens > 0 or _declared_total == 0:
+        _canon_total = _io_tokens
+        _canon_src = "input+output"
+    else:
+        _canon_total = None
+        _canon_src = None
+    if _canon_total is not None:
+        if _declared_total != _canon_total:
+            log.warning(
+                "[TOKEN-INVARIANT] reported total_tokens=%d != %s=%d "
+                "(input=%d output=%d) —— 规范化为 %d，差额记入 other_tokens",
+                _declared_total, _canon_src, _canon_total,
+                out["input"], out["output"], _canon_total)
+        out["total_tokens"] = _canon_total
+        out["other_tokens"] = max(0, _declared_total - _canon_total)
+    else:
+        log.warning(
+            "[TOKEN-INVARIANT] total_tokens=%d 但无 input/output/by_model 分项 "
+            "—— 标记 _total_invariant=unverified", _declared_total)
+        out["other_tokens"] = 0
+        out["_total_invariant"] = "unverified: 无 input/output/by_model 分项"
     out["cost"] = cost_estimate(out)
     # CR-2026-11-10-03：by_model 含未定价模型时，禁止同时输出
     # available=True 与 cost.usd=null —— 那是自相矛盾的账，消费端
@@ -432,34 +465,42 @@ GO_PLAN = {
 #: 未知模型一律走 unknown_models 分支，**绝不猜价**——日报必须能说"该模型成本未知"。
 PRICE_TABLE = {
     "mimo-v2.6-flash": {"in": 0.14, "out": 0.28, "cache_read": 0.0028},
+    "deepseek-v4.1-flash": {"in": 0.30, "out": 1.20, "cache_read": 0.006, "off_peak_mult": 0.5},
+    "deepseek-flash": {"in": 0.30, "out": 1.20, "cache_read": 0.006, "off_peak_mult": 0.5},
+    "deepseek-v4-flash": {"in": 0.30, "out": 1.20, "cache_read": 0.006, "off_peak_mult": 0.5},
+    "deepseek-v4-pro": {"in": 1.32, "out": 3.96, "cache_read": 0.044, "off_peak_mult": 0.5},
 }
-PRICE_TABLE_ASOF = "2026-09-27"
-PRICE_TABLE_SOURCE = "opencode Zen 价目表 + models.dev + benchable 三源交叉一致"
+PRICE_TABLE_ASOF = "2026-11-25"
+PRICE_TABLE_SOURCE = "DeepSeek 官方 API 定价 (api-docs.deepseek.com, 含缓存命中与错峰半价) + opencode Zen 价目表"
 
 #: 已知模型但**未核实到挂牌价**者（不是"忘了登记"，而是登记了"查无价"）。
 #: CR-2026-11-14-03：无价时必须显式 unsupported + 告警，禁止按 0 计费，
 #: 也禁止让 `cost.usd=None` 静默流进消费端（那在日报里读起来像"没花钱"）。
 #: 与 `unknown_models`（价目表漏项）分开记：两者修复动作不同——前者等挂牌，
-#: 后者是补本表。
-UNPRICED_MODELS = {
-    "deepseek-v4.1-flash": ("价目表尚无已核实挂牌价；补录前按 unsupported 计，"
-                            "禁止按 0 计费（CR-2026-11-14-03）"),
-}
+#: 后者是补本表。（D-140：deepseek-v4.1-flash 已按 DeepSeek 官方 API 价目表转正）
+UNPRICED_MODELS: Dict[str, str] = {}
 
 
 def cost_estimate(tok: Dict[str, Any]) -> Dict[str, Any]:
-    """按挂牌价折算窗口内 API 值消耗，并给出 $60 月上限占用率。
+    """按挂牌价折算窗口内 API 值消耗（含缓存命中与错峰半价），并给出 $60 月上限占用率。
 
-    实付仍是 $10/月（订阅制），此处算的是"消耗掉了多少 API 值"，用于判断
-    额度是否会触顶——这是唯一有运维意义的成本指标。
+    实付仍是订阅制，此处算的是"消耗掉了多少 API 值"，用于判断
+    额度是否会触顶与对比实付订阅费的经济账。
     """
-    out = {"usd": None, "unknown_models": [], "priced_models": [],
+    out = {"usd": None, "off_peak_usd": None, "cache_saved_usd": None,
+           "pricing_basis": None,
+           "unknown_models": [], "priced_models": [],
            "monthly_cap_usd": GO_PLAN["monthly_cap_usd"],
            "utilization_note": "消耗API值/60美元月上限", "asof": PRICE_TABLE_ASOF,
            "source": PRICE_TABLE_SOURCE}
     total = 0.0
+    total_off_peak = 0.0
+    total_saved = 0.0
     known = False
-    for m, v in (tok.get("by_model") or {}).items():
+    has_deepseek = False
+    by_model = tok.get("by_model") or {}
+    top_cache_read = float(tok.get("cache_read", 0) or 0)
+    for m, v in by_model.items():
         _key = str(m).lower()
         _short = str(m).split("/")[-1].lower()
         _declared = UNPRICED_MODELS.get(_key) or UNPRICED_MODELS.get(_short)
@@ -474,12 +515,29 @@ def cost_estimate(tok: Dict[str, Any]) -> Dict[str, Any]:
         if not px:
             out["unknown_models"].append(m)
             continue
-        c = ((float(v.get("input", 0) or 0) / 1e6) * px["in"]
-             + (float(v.get("output", 0) or 0) / 1e6) * px["out"])
-        total += c
+        in_tok = float(v.get("input", 0) or 0)
+        out_tok = float(v.get("output", 0) or 0)
+        cr_tok = float(v.get("cache_read", 0) or 0)
+        if cr_tok == 0 and len(by_model) == 1 and top_cache_read > 0:
+            cr_tok = top_cache_read
+        cache_hit = min(in_tok, cr_tok)
+        cache_miss = max(0.0, in_tok - cache_hit)
+        cr_px = float(px.get("cache_read", px["in"]))
+        c_peak = ((cache_miss / 1e6) * px["in"]
+                  + (cache_hit / 1e6) * cr_px
+                  + (out_tok / 1e6) * px["out"])
+        c_off_peak = c_peak * float(px.get("off_peak_mult", 1.0))
+        saved_by_cache = (cache_hit / 1e6) * max(0.0, px["in"] - cr_px)
+        total += c_peak
+        total_off_peak += c_off_peak
+        total_saved += saved_by_cache
         known = True
+        if "deepseek" in _short:
+            has_deepseek = True
         out["priced_models"].append(
-            {"model": m, "usd": round(c, 4),
+            {"model": m, "usd": round(c_peak, 4),
+             "off_peak_usd": round(c_off_peak, 4),
+             "cache_read": int(cache_hit),
              "calls": int(v.get("calls", 0) or 0)})
     if not known:
         out["usd"] = None
@@ -498,6 +556,9 @@ def cost_estimate(tok: Dict[str, Any]) -> Dict[str, Any]:
                     [d["model"] for d in _decl], out["unknown_models"])
         return out
     out["usd"] = round(total, 4)
+    out["off_peak_usd"] = round(total_off_peak, 4)
+    out["cache_saved_usd"] = round(total_saved, 4)
+    out["pricing_basis"] = "deepseek_official_api" if has_deepseek else "listed_price_table"
     out["cost_status"] = "priced"
     out["cap_check"] = "ok"
     _decl = out.get("unpriced_declared") or []
@@ -649,6 +710,9 @@ def collect(state: Dict[str, Any]) -> Dict[str, Any]:
             "calls": tok.get("calls", 0),
             "input_tokens": tok.get("input", 0),
             "output_tokens": tok.get("output", 0),
+            "cache_read": int(tok.get("cache_read", 0) or 0),
+            "cache_hit_pct": (round(100.0 * int(tok.get("cache_read", 0) or 0) / int(tok.get("input", 0) or 0), 1)
+                              if int(tok.get("input", 0) or 0) > 0 else None),
             "total_tokens": tok.get("total_tokens", 0),
             "by_model": tok.get("by_model", {}),
             "cost": tok.get("cost", {}),
@@ -656,7 +720,7 @@ def collect(state: Dict[str, Any]) -> Dict[str, Any]:
             "cap_check": tok.get("cap_check", "unknown"),
             "plan": GO_PLAN,
             "note": ("窗口=上一个完整日报周期（08:00→次日08:00），非滚动24h。"
-                     "成本按挂牌价折算，实付月费为订阅费。"),
+                     "成本按 DeepSeek 官方 API 定价（峰值/错峰半价/缓存命中）+ 挂牌价折算，实付月费为订阅费。"),
         },
 
         # ---- ⑤ 改码治理面（D-064：谁改了禁区、什么时候、依据是什么） ----

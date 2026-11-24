@@ -7,9 +7,11 @@
   python3 main.py --reset    # 清空状态从头开始（知识库等产物保留）
 """
 import argparse
+import json
 import logging
 import logging.handlers
 import os
+from pathlib import Path
 import sys
 import time
 import traceback
@@ -23,7 +25,10 @@ import llm
 import llm_backup  # noqa: F401  D-017 备用通道：导入即对 llm.chat 挂载熔断包装
 import notify
 import state as st
-from config import CYCLE_SLEEP_S, D_EVOLUTION, D_LOGS, UPTIME_LIMIT_MIN, ensure_dirs
+from config import CYCLE_SLEEP_S, D_EVOLUTION, D_LOGS, D_STATE, UPTIME_LIMIT_MIN, ensure_dirs
+
+_IMPORT_D_STATE = D_STATE
+PLANNED_RECYCLE_MAX_AGE_S = 600
 
 T0 = time.time()
 
@@ -57,6 +62,28 @@ def ceo_sleep_seconds():
         pass
     return CYCLE_SLEEP_S
 
+def _planned_recycle_flag_path():
+    if D_STATE != _IMPORT_D_STATE:
+        return Path(D_STATE) / "planned_recycle.flag"
+    import config
+    return Path(getattr(config, "D_STATE", D_STATE)) / "planned_recycle.flag"
+
+
+def _write_planned_recycle_flag(now_ts=None):
+    flag = _planned_recycle_flag_path()
+    try:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "ts": float(time.time() if now_ts is None else now_ts),
+            "at": st.now_iso(),
+            "reason": "uptime_limit_recycle",
+            "uptime_limit_min": UPTIME_LIMIT_MIN,
+        }
+        st.write_json_atomic(flag, payload)
+    except Exception as e:  # noqa: BLE001 —— 回收标记写失败不阻断正常退出
+        log.warning("写入计划回收标记失败(%s): %s", flag, e)
+
+
 def startup_notify(state):
     """进程启动通知（限频 6 小时，防 crashloop 刷屏）。
 
@@ -64,9 +91,40 @@ def startup_notify(state):
     原 30 分钟限频等于每 110 分钟必发一条"进程启动"——纯运维噪音，用户明确反馈
     属"废话"。现提高至 6 小时限频，并压缩成单行：日常回收不再刷屏，
     但进程若真在异常重启，6 小时内仍会被看见。
+    D-140：若检测到新鲜的 `D_STATE/planned_recycle.flag`（<=600s），消费并跳过启动通知。
     进度信息由每天 8:00 的 CEO 日报统一承载，不需在此重复。
     """
     import datetime as dt
+    flag = _planned_recycle_flag_path()
+    if flag.exists():
+        is_fresh = False
+        age_s = None
+        try:
+            raw = flag.read_text(encoding="utf-8").strip()
+            ts_val = None
+            if raw.startswith("{"):
+                data = json.loads(raw)
+                if isinstance(data, dict) and data.get("ts") is not None:
+                    ts_val = float(data["ts"])
+            elif raw:
+                ts_val = float(raw)
+            if ts_val is None:
+                ts_val = flag.stat().st_mtime
+            age_s = time.time() - ts_val
+            is_fresh = -60.0 <= age_s <= PLANNED_RECYCLE_MAX_AGE_S
+        except Exception as e:  # noqa: BLE001
+            log.warning("读取计划回收标记失败(%s): %s", flag, e)
+        finally:
+            try:
+                flag.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+        if is_fresh:
+            log.info("检测到新鲜计划内存回收标记(age=%.1fs <= %ds)，跳过启动通知",
+                     age_s, PLANNED_RECYCLE_MAX_AGE_S)
+            return
+        log.info("计划内存回收标记已过期或无效(age=%s)，已清理并正常发送启动通知", age_s)
+
     now = dt.datetime.now(dt.timezone.utc)
     last = state.get("last_startup_notify")
     if last and (now - dt.datetime.fromisoformat(last)).total_seconds() < 21600:
@@ -300,6 +358,7 @@ def main():
         # Worker 隔离：进程存活超过上限，主动干净退出，systemd 拉起全新进程（防内存膨胀）
         if uptime_minutes() > UPTIME_LIMIT_MIN:
             log.info("存活超 %d 分钟，主动回收进程", UPTIME_LIMIT_MIN)
+            _write_planned_recycle_flag()
             break
 
     log.info("进程退出，llm stats=%s", llm.stats())

@@ -2579,24 +2579,6 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
                     log.info("D-063 墓碑样本: %s", _samples)
             except Exception as e:  # noqa: BLE001
                 _degrade("tombstone_sample_explain", e, "samples_missing")
-            # D-064 补：此前只写 log.info ⇒ **通知面完全看不到墓碑**（用户已在
-            # Telegram 里抱怨"看不到变化"）。现一次性上报，且**只在真有新增墓碑时发**
-            # ——`mark_stale_families_tombstoned` 对已墓碑条目幂等，故不会每轮刷屏。
-            try:
-                import notify as _nt
-                _top = sorted(
-                    (f for f, v in (state.get("structure_reject") or {}).items()
-                     if isinstance(v, dict) and v.get("archived") is True
-                     and int(v.get("archived_at_cyc") or 0) == int(state.get("cycle") or -1)),
-                    key=lambda f: -int((state["structure_reject"][f] or {}).get("count", 0) or 0))
-                _names = "、".join(str(f)[:28] for f in _top[:5])
-                _nt.board(
-                    f"🪦 已封存：{_marked} 个陈旧失败族群移出告警/门禁视野\n"
-                    f"多数族群：{_names}\n"
-                    f"（cycle {state.get('cycle')}；台账保留供审计，生成侧未停止、不会自动拦截）"
-                )
-            except Exception as e:  # noqa: BLE001 —— 通知失败绝不影响本节点
-                _degrade("tombstone_board", e, "notify_lost")
     except Exception as e:  # noqa: BLE001
         _degrade("d063_tombstone", e, "tombstoning_off")
 

@@ -826,7 +826,11 @@ def dsr_pass(observed_sharpe: Any, dsr_result: Dict[str, Any]) -> bool:
         log.warning("DSR 判定：observed_sharpe=%r 不可用 ⇒ fail-closed 否决",
                     observed_sharpe)
         return False
-    return obs >= float(info["value"])
+    thr = float(info["value"])
+    passed = obs >= thr
+    log.info("[DSR-LADDER] level=%d obs_sharpe=%.4f %s p99=%.4f (snapshot_cycle=%s)",
+             level, obs, ">=" if passed else "<", thr, info.get("snapshot_cycle"))
+    return passed
 
 
 # ---------------------------------------------------------------- 观测与决策
@@ -1147,6 +1151,23 @@ def rollback(state: Dict[str, Any], reason: str, cycle: Optional[int]) -> Dict[s
     return st
 
 
+def _notify_terminal(state: Dict[str, Any], reason: str, cycle: Optional[int]) -> None:
+    """首次进入第 6 级终态时发送一次紧急董事会告警（失败显式留痕，不阻断落盘）。"""
+    try:
+        import notify as _notify
+        snap = (state or {}).get("dsr_p99_snapshot") or {}
+        p99_txt = ("%.4f" % float(snap["p99"])) if isinstance(snap, dict) and snap.get("p99") is not None else "-"
+        msg = (
+            f"⛔ 放宽阶梯进入终态（Level {TERMINAL_LEVEL}：当前搜索空间无解）\n"
+            f"轮次：cycle={cycle} | 原因：{str(reason)[:200]}\n"
+            f"当前 DSR p99 快照：{p99_txt} | LADDER_5_approved={_ladder5_approved()}\n"
+            f"处置：继续放宽已无效，需人工干预假设/因子池/搜索空间。"
+        )
+        _notify.board(msg, tag="ladder_terminal", high=True)
+    except Exception as e:  # noqa: BLE001 —— 通知失败绝不阻断终态持久化
+        log.warning("放宽阶梯终态董事会通知失败(显式降级,终态照常落盘): %s", e)
+
+
 def mark_exhausted(state: Dict[str, Any], reason: str,
                    cycle: Optional[int]) -> Dict[str, Any]:
     """置第 6 级终态：报「当前搜索空间无解」。**不落盘**。"""
@@ -1154,6 +1175,7 @@ def mark_exhausted(state: Dict[str, Any], reason: str,
     st["history"] = list(st.get("history") or [])
     if st.get("corrupt"):
         raise LadderRefused("状态文件损坏 ⇒ fail-closed：拒绝置终态（需人工处置）")
+    was_terminal = bool(st.get("terminal"))
     level = int(st.get("level") or 0)
     st["history"].append({
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1171,8 +1193,14 @@ def mark_exhausted(state: Dict[str, Any], reason: str,
     st["since_cycle"] = cycle
     st["stall_streak"] = 0
     st["history"] = st["history"][-_MAX_HISTORY:]
+    # 若 LADDER_5 已批准且尚无有效 p99 快照，补抓一次以防 level=6 退回缺失拒绝
+    snap = st.get("dsr_p99_snapshot")
+    if _ladder5_approved() and (not isinstance(snap, dict) or snap.get("p99") is None):
+        st = _capture_dsr_p99(st, cycle)
     log.warning("放宽阶梯终态：第 %d 级 —— 当前搜索空间无解 | 原因=%s | "
                 "继续放宽不是解法，须人工改假设/扩机制", TERMINAL_LEVEL, reason)
+    if not was_terminal:
+        _notify_terminal(st, reason, cycle)
     return st
 
 
@@ -1225,6 +1253,11 @@ def tick(cycle: Optional[int], validated_count: Any,
         raise LadderRefused("tick() 需要整数 cycle（拿到 %r）" % (cycle,))
     st = load_state()
     if st.get("terminal"):
+        if int(st.get("level") or 0) >= MAX_AUTO_LEVEL and _ladder5_approved():
+            snap = st.get("dsr_p99_snapshot")
+            if not isinstance(snap, dict) or snap.get("p99") is None:
+                st = _capture_dsr_p99(st, cyc)
+                save_state(st)
         return st, "ladder=terminal(lv%d:搜索空间无解)" % int(st.get("level") or 0)
     if st.get("corrupt"):
         return st, "ladder=corrupt(不动作,需人工处置)"

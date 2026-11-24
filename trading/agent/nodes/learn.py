@@ -258,16 +258,28 @@ def procurement_proposal(inv: Dict[str, Any]) -> Dict[str, Any]:
 
     返回 proposal 供 ceo_review 的 prompt 使用；真正写 `procurement.json`
     的是 `ceo_review._apply_ceo_procurement()`（CEO 的判定，source=ceo_review）。
+    D-140（CR-2026-11-24-02）：`queue_pending > 0` 只触发容量/积压告警（`capacity_alert`），
+    不得再把 `need_hint` / `suggest_want` 设为 True/3（积压时更应先消化队列而非继续进货）。
     """
     reasons = []
     if int(inv.get("new_30d") or 0) == 0:
         reasons.append("近30天因子池无新增")
-    if int(inv.get("queue_pending") or 0) > 0:
-        reasons.append("实现队列积压%d张" % int(inv.get("queue_pending") or 0))
     if float(inv.get("usage_ratio") or 0) > 0.8:
         reasons.append("因子复用率%.0f%%（>80%%）" % (100 * float(inv.get("usage_ratio") or 0)))
-    return {"need_hint": bool(reasons), "reasons": reasons,
-            "suggest_want": 3 if reasons else 0}
+    queue_pending = int(inv.get("queue_pending") or 0)
+    capacity_alert = queue_pending > 0
+    capacity_reasons = (
+        ["实现队列积压%d张（消化积压优先，不触发新因子采购）" % queue_pending]
+        if capacity_alert else []
+    )
+    return {
+        "need_hint": bool(reasons),
+        "reasons": reasons,
+        "suggest_want": 3 if reasons else 0,
+        "capacity_alert": capacity_alert,
+        "queue_pending": queue_pending,
+        "capacity_reasons": capacity_reasons,
+    }
 
 
 def apply_ceo_procurement(result: Dict[str, Any], cycle: int) -> Dict[str, Any]:

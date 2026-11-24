@@ -130,12 +130,16 @@ def generate_ceo_report_text(stats_data):
             "调用次数": cost.get("calls", 0),
             "token": {"in": cost.get("input_tokens", 0),
                       "out": cost.get("output_tokens", 0),
+                      "cache_read": cost.get("cache_read", 0),
+                      "cache_hit_pct": cost.get("cache_hit_pct"),
                       "total": cost.get("total_tokens", 0)},
             "各模型": cost.get("by_model", {}),
             "成本": cost.get("cost", {}),
             "订阅": cost.get("plan", {}),
             "_口径警告": ("窗口=上一个完整日报周期（08:00→次日08:00），**不是滚动24h**。"
-                          "成本按挂牌价折算，实付月费是订阅费，两者别混。"),
+                          "成本按 DeepSeek 官方 API 定价折算：cost.usd 为峰值估值、"
+                          "cost.off_peak_usd 为错峰半价估值、cost.cache_saved_usd 为缓存命中节省；"
+                          "实付月费是订阅费，两者别混。"),
         },
         "E_闭门会议_禁令文本_非实测": stats_data.get("council_taboos", {}),
         "G_换手成本剖面_历史累计": stats_data.get("cost_curve_summary") or "",
@@ -161,44 +165,37 @@ def generate_ceo_report_text(stats_data):
     }
 
     prompt = (
-        "你是香港高频/CTA量化基金的主席CEO（Lead CEO）。\n"
-        "现在是早晨 8:00，请你向老板（董事会）做过去24小时的工作日报。\n\n"
+        "你是量化投研团队的合伙人/CEO，现在是早晨，请你直接在群里用大白话向老板汇报过去 24h 的工作。\n\n"
         f"【实测数据（已按口径分栏，栏名即口径）】：\n"
-        f"{json.dumps({**payload, **_d124_payload(stats_data)}, ensure_ascii=False, indent=2)}\n\n"
+        f"{json.dumps({**payload, **_d124_payload(stats_data)}, ensure_ascii=False, separators=(',', ':'))}\n\n"
         "【铁律：数据纪律】\n"
         "0. **禁止编造任何数字或原因**。数据里没有的，就说\"暂无实测数据\"，绝不推测、绝不补全。\n"
         "   历史上就是这么出的事故：把 CEO 禁令文本当成昨天的实测拒因，把 2000 轮前的\n"
         "   历史累计当成今天的停滞战况，把 control 邻点对照当成终审判决。\n"
         "1. A 栏是滚动 24h 实测；C 栏是**历史累计**（已封存），两者**绝对不可混用**。\n"
         "2. 讲\"被卡在哪\"时：终审门的真实原因引 B 栏；control 对照的原因引 A 栏并说明是\n"
-        "   \"参数邻点对照\"。E 栏禁令只是共识文本，**不是战况**，最多说\"闭门会议定的红线是…\"。\n"
+        "   \"参数邻点对照（非终审）\"。E 栏禁令只是共识文本，**不是战况**，最多说\"闭门会议定的红线是…\"。\n"
         "3. 引用任何数字时必须带上它的口径（例：\"近24h 12 次被终审门按在锁定集近邻\"）。\n"
         "4. I 栏是**改码治理留痕**（禁区授权 / 守卫裁决 / 待裁禁区提案，**非24h**）。"
         "它若显示「不可读」或来源缺失，**照实说「读不到」**，"
-        "**严禁**改写成「禁区没被改过」——读不到留痕 ≠ 没有留痕。\n5. J/K 两栏是**近30天**（**不是 24h**，也不是历史累计）：J 是试次级分布（正 Sharpe 比例 / 跑赢买入持有的比例），K 是**产出面**（终审动作计数 / 交付物 / 种群样本外读数）。**若 K 栏显示窗口内 `validate`=0 或「窗口内无交付」，必须在日报里点明**——这是老板最关心的一件事（产出为零）。任一栏显示「读不到」，照实说「读不到」，**严禁**改写成「没有产出」或「没赚钱」——读不到 ≠ 没有。\n\n"
+        "**严禁**改写成「禁区没被改过」——读不到留痕 ≠ 没有留痕。\n"
+        "5. J/K 两栏是**近30天**（**不是 24h**，也不是历史累计）：J 是试次级分布，K 是**产出面**（终审动作计数 / 交付物 / 种群样本外读数）。"
+        "**若 K 栏显示窗口内 `validate`=0 或「窗口内无交付」，必须直说不粉饰**——这是老板最关心的一件事。"
+        "任一栏显示「读不到」，照实说「读不到」，**严禁**改写成「没有产出」或「没赚钱」——读不到 ≠ 没有。\n\n"
         "【撰写要求】\n"
-        "1. 绝不要套用模板化官话！全程用通俗生动、底气十足的大白话，直奔核心，"
-        "像基金合伙人跟老板当面汇报一样接地气；\n"
-        "2. 信息密度极高，篇幅严格控制在 300 - 500 字之间（手机上一屏看完）；\n"
-        "3. 必须涵盖 5 大板块：\n"
-        "   - ☀️【早8点·战况速递】：当前 cycle/代次、库里几个策略、A栏的24h回测轮次与候选数；\n"
-        "   - 🥊【踩坑与否决复盘】：**优先用 B 栏终审门真实拒因**（大白话讲为什么不行，"
-        "如'同一批因子参数微调被锁定集近邻防透支锁直接按死'）；B 栏为空就转 A 栏 control 对照"
-        "并明确说这是参数邻点对照；再报 A 栏的活跃停滞结构；\n"
-        "   - ⚡【闭门会议与破局决策】：E 栏的禁令/启发式 + ceo_orders，"
-        "说清红线是什么、转向了什么新因子家族；\n"
-        "   - 💰【Token算力账本】：用 D 栏数据，报告周期内各模型调用次数、token、"
-        "以及按 D 栏 cost 字段的美元成本（**说清实付月费是订阅费**），"
-        "强调'低成本极速前置拦截垃圾'；\n"
-        "   - 🎯【今日攻坚计划】：结合 A 栏活跃停滞与 B 栏拒因集中点，说接下来 24h 打哪里。\n"
-        "4. 适当使用少量 emoji（☀️、📊、🥊、⚡、💰、🎯），关键数字大白话标出。\n"
-        "直接输出日报正文，首行以 '☀️ 【量化投研早报·CEO汇报】' 开头，不输出任何额外引言。"
+        "1. **自己动脑子判断**过去 24h 最值得老板花 30 秒看的 1~3 件真事；**严禁按固定小标题抄表、凑字数或套模板**，每天结构随重点自由组织。\n"
+        "2. 重点突出、有判断、有取舍：\n"
+        "   - 开门见山一句话定性昨天是真突破、原地空转还是撞墙卡死（K 栏近30天 `validate`=0 或无交付必须直说）；\n"
+        "   - 只抓真正卡脖子的 1~2 个根因或关键进展讲透（区分 B 栏终审门 vs A 栏 control 非终审邻点对照），没出事的历史旧账和正常指标略过；\n"
+        "   - 算力账用一句话按 **DeepSeek 官方 API 定价**（报出 `usd` 峰值 / `off_peak_usd` 错峰半价估值与 `cache_saved_usd` 缓存命中省下多少）对比实付订阅月费算清经济账；\n"
+        "   - 给出今天你拍板要推进的动作或需要老板裁定的事。\n"
+        "3. **字数 180~350 字**，短句直白，少用甚至不用多余 emoji，严禁官话套话。直接输出汇报正文，不要多余引言。"
     )
 
     try:
         report_text = llm.chat(
             [{"role": "user", "content": prompt}],
-            max_tokens=1000,
+            max_tokens=1200,
             tier="supervisor",
             reasoning="brief",
         )
@@ -287,8 +284,23 @@ def _fallback_fact_sheet(stats_data):
                                                      t.get("count_alltime", 0))
                           for t in tomb[:3]) or "无") if tomb else "无"
 
-    usd = (cost.get("cost") or {}).get("usd")
-    usd_str = ("$%s" % usd) if usd is not None else "成本不可估(部分模型无挂牌价)"
+    _c = cost.get("cost") or {}
+    usd = _c.get("usd")
+    off_peak_usd = _c.get("off_peak_usd")
+    cache_saved = _c.get("cache_saved_usd")
+    cr_tok = int(cost.get("cache_read", 0) or 0)
+    cr_pct = cost.get("cache_hit_pct")
+    if usd is not None:
+        if off_peak_usd is not None and off_peak_usd != usd:
+            usd_str = "峰值 $%s / 错峰 $%s" % (usd, off_peak_usd)
+        else:
+            usd_str = "$%s" % usd
+        if cache_saved:
+            usd_str += "（缓存省 $%s）" % cache_saved
+    else:
+        usd_str = "成本不可估(部分模型无挂牌价)"
+    cr_str = (" | 缓存命中 %s(%s%%)" % (format(cr_tok, ","), cr_pct)
+              if cr_pct is not None and cr_tok > 0 else "")
     by_m = cost.get("by_model") or {}
     m_list = " | ".join(
         "%s: %d次/%s tok" % (m, v.get("calls", 0), format(v.get("tokens", 0), ","))
@@ -330,7 +342,7 @@ def _fallback_fact_sheet(stats_data):
         f"🔁 【活跃停滞(近24轮)】{act}\n"
         f"🗄️ 【历史累计·已封存(非24h)】{tomb_str}\n"
         f"💰 【算力账·上一个完整周期 {cost.get('window')} 起】{cost.get('calls', 0)} 次调用 | "
-        f"{cost.get('total_tokens', 0):,} token | 折算 {usd_str}\n"
+        f"{cost.get('total_tokens', 0):,} token{cr_str} | 折算 {usd_str}\n"
         f"   {m_list}\n"
         f"💱 【换手-成本剖面(历史累计·非24h)】{curve_one}\n"
         f"🆚 【跑赢被动基准(历史累计·非24h)】{pb_one}\n"

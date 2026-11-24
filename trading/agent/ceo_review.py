@@ -30,7 +30,157 @@ ORDERS_FILE = os.path.join(str(D_EVOLUTION), "ceo_orders.json")
 MAX_ORDERS_PER_REVIEW = 3
 MAX_REVIEWS_PER_DAY = 2
 EMERGENCY_COOLDOWN_S = 6 * 3600
+STALE_QUARANTINE_ORDER_S = 6 * 3600
+CORE_ACTIVE_TEMPLATES = frozenset({"factor_combo", "factor_rank", "factor_consensus"})
+_QUARANTINE_INTENT_KEYWORDS = (
+    "quarantine_template", "quarantine", "隔离", "禁用", "冻结", "暂停", "ban", "disable", "pause"
+)
 _FORBIDDEN_BRIEF = ", ".join(FORBIDDEN_FILES[:8])
+
+
+def _parse_order_ts(order):
+    """解析 ceo_orders.json 条目时间戳（秒）。仅含日期时按当日 00:00；无法解析返回 (None, False)。"""
+    if not isinstance(order, dict):
+        return None, False
+    for key in ("created_at_ts", "ts", "timestamp"):
+        v = order.get(key)
+        if v is not None and not isinstance(v, bool):
+            try:
+                return float(v), False
+            except (TypeError, ValueError):
+                pass
+    for key in ("created_at", "at"):
+        raw = str(order.get(key) or "").strip()
+        if not raw:
+            continue
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(raw[:19], fmt).timestamp(), False
+            except ValueError:
+                pass
+        try:
+            d = datetime.date.fromisoformat(raw[:10])
+            return datetime.datetime.combine(d, datetime.time.min).timestamp(), True
+        except ValueError:
+            pass
+    return None, False
+
+
+def _extract_quarantined_templates(order):
+    """识别模板隔离类指令及其覆盖的核心活跃模板集合。返回 (is_quarantine_order, set_of_templates)。"""
+    if not isinstance(order, dict):
+        return False, set()
+    task_str = str(order.get("task") or "")
+    task_low = task_str.lower()
+    params = order.get("params") if isinstance(order.get("params"), dict) else {}
+    action = str(params.get("action") or params.get("kind") or order.get("kind") or "").strip().lower()
+    explicit_qt = (
+        action == "quarantine_template"
+        or "quarantine_template" in task_low
+        or str(order.get("type") or "").strip().lower() == "quarantine_template"
+    )
+    has_intent = explicit_qt or any(kw in task_low for kw in _QUARANTINE_INTENT_KEYWORDS)
+    if not has_intent:
+        return False, set()
+
+    targets = set()
+    for tpl in CORE_ACTIVE_TEMPLATES:
+        if tpl in task_low:
+            targets.add(tpl)
+    for k in ("template", "templates", "target", "targets"):
+        val = params.get(k)
+        if isinstance(val, str):
+            vl = val.strip().lower()
+            if vl in ("all", "*", "all_templates"):
+                targets.update(CORE_ACTIVE_TEMPLATES)
+            else:
+                for tpl in CORE_ACTIVE_TEMPLATES:
+                    if tpl in vl:
+                        targets.add(tpl)
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                il = str(item or "").strip().lower()
+                if il in ("all", "*", "all_templates"):
+                    targets.update(CORE_ACTIVE_TEMPLATES)
+                elif il in CORE_ACTIVE_TEMPLATES:
+                    targets.add(il)
+    if explicit_qt and not targets:
+        if any(tok in task_low for tok in ("全部", "所有", "all", "*")):
+            targets.update(CORE_ACTIVE_TEMPLATES)
+    is_tpl_q = explicit_qt or bool(targets)
+    return is_tpl_q, targets
+
+
+def triage_ceo_orders(orders_file=None, now=None):
+    """清理/驳回自杀式（同时隔离全部核心模板）或 >6h 过期的模板隔离待办单。"""
+    path = orders_file or ORDERS_FILE
+    orders = read_json(path, [])
+    if not isinstance(orders, list):
+        return {"rejected": 0, "stale_rejected": 0, "suicidal_rejected": 0, "total": 0}
+    now_ts = time.time() if now is None else float(now)
+    today_date = datetime.date.fromtimestamp(now_ts).isoformat()
+    changed = False
+    stale_rejected = 0
+    suicidal_rejected = 0
+    active_quarantines = []
+
+    def _reject_order(o, reason_text):
+        o["status"] = "rejected"
+        o["rejected_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
+        o["rejected_by"] = "ceo_review_triage"
+        o["reject_reason"] = reason_text
+
+    # 1) 过滤并驳回 >6h 过期的 pending 模板隔离单
+    for o in orders:
+        if not isinstance(o, dict) or o.get("status") != "pending" or o.get("task") == "board_request":
+            continue
+        is_qt, tpls = _extract_quarantined_templates(o)
+        if not is_qt:
+            continue
+        ts_val, date_only = _parse_order_ts(o)
+        is_stale = False
+        if ts_val is not None:
+            if date_only:
+                order_date = datetime.date.fromtimestamp(ts_val).isoformat()
+                is_stale = order_date < today_date
+            else:
+                is_stale = (now_ts - ts_val) > STALE_QUARANTINE_ORDER_S
+        if is_stale:
+            _reject_order(o, "自动驳回：模板隔离指令已过期(>6h)，防止死锁或误触发紧急复评")
+            stale_rejected += 1
+            changed = True
+            continue
+        active_quarantines.append((o, tpls))
+
+    # 2) 检测并驳回自杀式全核心模板隔离（单条覆盖全部，或其余 pending 隔离单合力覆盖全部）
+    survivors = []
+    for o, tpls in active_quarantines:
+        if tpls >= CORE_ACTIVE_TEMPLATES:
+            _reject_order(o, "自动驳回：禁止同时隔离全部核心活跃模板(factor_combo/factor_rank/factor_consensus)")
+            suicidal_rejected += 1
+            changed = True
+        else:
+            survivors.append((o, tpls))
+
+    union_tpls = set()
+    for _, tpls in survivors:
+        union_tpls.update(tpls)
+    if survivors and union_tpls >= CORE_ACTIVE_TEMPLATES:
+        for o, _ in survivors:
+            _reject_order(o, "自动驳回：多条待执行指令合力隔离全部核心活跃模板(自杀式死锁)")
+            suicidal_rejected += 1
+            changed = True
+
+    if changed:
+        write_json_atomic(path, orders)
+        log.warning("CEO订单分诊自动驳回 %d 条异常模板隔离单(stale=%d, suicidal=%d) -> %s",
+                    stale_rejected + suicidal_rejected, stale_rejected, suicidal_rejected, path)
+    return {
+        "rejected": stale_rejected + suicidal_rejected,
+        "stale_rejected": stale_rejected,
+        "suicidal_rejected": suicidal_rejected,
+        "total": len(orders),
+    }
 
 
 def _tail_jsonl_counts(path, keys, max_lines=400):
@@ -163,6 +313,7 @@ def should_run_emergency_review(state=None):
     if last_ts is not None and (time.time() - last_ts) < EMERGENCY_COOLDOWN_S:
         return False
 
+    triage_ceo_orders()
     orders = read_json(ORDERS_FILE, [])
     pending_orders = [
         o for o in (orders if isinstance(orders, list) else [])
@@ -204,6 +355,8 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
         prev_count = 1
     now_ts = time.time()
 
+    if not dry_run:
+        triage_ceo_orders()
     mats = _collect_materials(state)
     material_text = json.dumps(mats, ensure_ascii=False, default=str)[:9000]
 
@@ -279,6 +432,7 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
 
         recs = read_json(HOTFIX_FILE, [])
         dispatched_hotfixes = []
+        proposals_appended = 0
         cyc = (state or {}).get("cycle")
         for b in bugs:
             bid = str(b.get("id") or f"CR-{today_str}-{len(recs)+1}")
@@ -286,11 +440,14 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
             blocked = [r for r in rels if _guard.is_forbidden(r) or not self_improve_scope_check(r)[0]]
             if blocked:
                 why_msg = f"[{bid}] {str(b.get('task') or '')}"[:400]
+                appended_here = 0
                 for r in blocked:
                     try:
                         _guard.record_zone_proposal(r, why_msg, cycle=cyc)
+                        appended_here += 1
                     except Exception as e:  # noqa: BLE001 —— 提案落盘异常不阻断评估
                         log.warning("CEO禁区提案落盘失败(%s): %s", r, e)
+                proposals_appended += appended_here
                 record["proposals_recorded"].append({
                     "id": bid,
                     "files": blocked,
@@ -325,6 +482,22 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
             log.info("CEO系统评估下发 %d 条修复指令 -> %s", len(dispatched_hotfixes), HOTFIX_FILE)
         if record["proposals_recorded"]:
             log.info("CEO系统评估转禁区/越权提案 %d 条 -> zone_proposals", len(record["proposals_recorded"]))
+            if proposals_appended > 0:
+                try:
+                    import notify as _notify
+                    lines = []
+                    for pr in record["proposals_recorded"][:3]:
+                        files_s = ", ".join(str(f) for f in (pr.get("files") or []))
+                        lines.append(
+                            f"- [{pr.get('id')}] ({pr.get('severity')}) {files_s}: {str(pr.get('task') or '')[:100]}"
+                        )
+                    msg = (
+                        f"🚧 CEO 评估转禁区/越权提案 {len(record['proposals_recorded'])} 条（待董事会裁定）\n"
+                        + "\n".join(lines)
+                    )
+                    _notify.board(msg, tag="zone_proposal")
+                except Exception as e:  # noqa: BLE001 —— 通知失败显式降级，不阻断评估落盘
+                    log.warning("CEO禁区提案董事会通知失败(显式降级,提案已落盘): %s", e)
 
     write_json_atomic(REVIEW_FILE, record)
     if state is not None:

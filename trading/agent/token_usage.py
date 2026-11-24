@@ -115,6 +115,7 @@ def _snapshot(d):
                 "calls": int(v.get("calls", 0) or 0),
                 "input": int(v.get("input", 0) or 0),
                 "output": int(v.get("output", 0) or 0),
+                "cache_read": int(v.get("cache_read", 0) or 0),
             }
     return snap
 
@@ -164,10 +165,13 @@ def _period_delta(d, per):
         if not isinstance(v, dict):
             continue
         b = base_bm.get(m) or {}
-        e = bm.setdefault(canonical_model(m), {"calls": 0, "input": 0, "output": 0})
+        e = bm.setdefault(canonical_model(m), {"calls": 0, "input": 0, "output": 0, "cache_read": 0})
         e["calls"] += int(v.get("calls", 0) or 0) - int(b.get("calls", 0) or 0)
         e["input"] += int(v.get("input", 0) or 0) - int(b.get("input", 0) or 0)
         e["output"] += int(v.get("output", 0) or 0) - int(b.get("output", 0) or 0)
+        e["cache_read"] += int(v.get("cache_read", 0) or 0) - int(b.get("cache_read", 0) or 0)
+    for v in bm.values():
+        v["cache_read"] = max(0, v["cache_read"])
     out["by_model"] = {m: v for m, v in bm.items() if v["calls"] > 0}
     out["total_tokens"] = out["input"] + out["output"] + out["reasoning"]
     return out
@@ -223,10 +227,11 @@ def add(calls=1, input_t=0, output_t=0, reasoning=0,
         d["cache_write"] += cache_write
         if model:
             model = canonical_model(model)  # 落账前归一化，新账不再分裂
-            m = d["by_model"].setdefault(model, {"calls": 0, "input": 0, "output": 0})
+            m = d["by_model"].setdefault(model, {"calls": 0, "input": 0, "output": 0, "cache_read": 0})
             m["calls"] += 1
             m["input"] += input_t
             m["output"] += output_t
+            m["cache_read"] = int(m.get("cache_read", 0) or 0) + cache_read
         write_json_atomic(FILE, d)
 
 
@@ -270,10 +275,13 @@ def summary(period="current"):
         b = base_bm.get(m) or {}
         # 按归一化 key 累加差分：历史已分裂的多个注册名在此合并为一条记录
         # （CR-20260924-2）。先累加再过滤，避免某别名差分为负时丢其 token 量。
-        e = bm.setdefault(canonical_model(m), {"calls": 0, "input": 0, "output": 0})
+        e = bm.setdefault(canonical_model(m), {"calls": 0, "input": 0, "output": 0, "cache_read": 0})
         e["calls"] += int(v.get("calls", 0) or 0) - int(b.get("calls", 0) or 0)
         e["input"] += int(v.get("input", 0) or 0) - int(b.get("input", 0) or 0)
         e["output"] += int(v.get("output", 0) or 0) - int(b.get("output", 0) or 0)
+        e["cache_read"] += int(v.get("cache_read", 0) or 0) - int(b.get("cache_read", 0) or 0)
+    for v in bm.values():
+        v["cache_read"] = max(0, v["cache_read"])
     bm = {m: v for m, v in bm.items() if v["calls"] > 0}
     out["by_model"] = bm
     out["total_tokens"] = out["input"] + out["output"] + out["reasoning"]
@@ -293,10 +301,11 @@ def summary(period="current"):
         if not isinstance(v, dict):
             continue
         e = life_bm.setdefault(canonical_model(m),
-                               {"calls": 0, "input": 0, "output": 0})
+                               {"calls": 0, "input": 0, "output": 0, "cache_read": 0})
         e["calls"] += int(v.get("calls", 0) or 0)
         e["input"] += int(v.get("input", 0) or 0)
         e["output"] += int(v.get("output", 0) or 0)
+        e["cache_read"] += int(v.get("cache_read", 0) or 0)
     life["by_model"] = life_bm
     out["lifetime"] = life
     return out
@@ -329,7 +338,8 @@ def _summary_last_closed():
         if isinstance(v, dict):
             bm[m] = {"calls": int(v.get("calls", 0) or 0),
                      "input": int(v.get("input", 0) or 0),
-                     "output": int(v.get("output", 0) or 0)}
+                     "output": int(v.get("output", 0) or 0),
+                     "cache_read": int(v.get("cache_read", 0) or 0)}
     out["by_model"] = bm
     out["total_tokens"] = int(last.get("total_tokens", 0) or 0) or (
         out["input"] + out["output"] + out["reasoning"])

@@ -494,7 +494,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   旧值 ee8ab06d22ee6f5102f0fa2708e19dcc 为 D-118 期，
             #   4a6ebde8de615f12a92c612a7b88959c 为本次「单行替换 + 末尾追加」重构前
             #   的中间态（**不落盘、不部署**，仅本地存在过约 10 分钟）。
-            "trading/agent/daily_report.py": "6d0fb70b719331904ab3954c88b615fc",
+            # D-140（2026-11-25）：daily_report.py 三次重登记——废除五段僵化日报模板、
+            #   CEO 自主判断摘要 + DeepSeek 官方 API 定价（峰值/错峰半价/缓存命中）接入。
+            "trading/agent/daily_report.py": "8e1749b6f547652c6dca82d5266c257d",
             # D-128（2026-11-02）：independent_eval.py 补入 md5 清单（与下面 git 侧清单
             #   同批，两份必须同时改，否则是半覆盖）。锚覆盖 12 → 13 个文件。
             # 2026-11-03 重登记：模块头补入「为什么 V1 不能复用 audit_lookahead」一节
