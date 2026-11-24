@@ -33,7 +33,7 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 3. **标准实施闭环**：
    - 先读码/查真机，锁定现象、根因与消费方；
    - 实施修改（遵循纯标准库、fail-closed 与显式降级原则）；
-   - 跑通全量测试与孤儿/密钥扫描；
+   - 按改动面分层验证：小改动/单模块/独立新功能只跑定向单测 + `py_compile` + 密钥扫描，不再无差别跑全量；仅在动禁区/核心门禁或跨模块大改时跑全量测试；
    - 重要结论追加入 `docs/claims_ledger.md`（**结论审计轨迹**，只增不改 + SHA1 哈希链）并跑 `py -3.11 scripts/check_claims.py`（须退出码 0）；重要修复记录进 `docs/bug_fix_log.md`（含回滚点与风险）。
 
 > **`事实` 类结论必须通过以下四关**（`check_claims.py` 负责校验字段完整性与锚点指纹，不替代人工判断）：
@@ -86,10 +86,15 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 
 ## 4. 测试、部署与仓库规范
 
-- **本地全量测试**（必须在 `trading/` 目录内执行）：
-  ```bash
-  cd trading && py -3.11 -m unittest discover -s tests -q
-  ```
+- **本地测试（分层执行，必须在 `trading/` 目录内执行）**：
+  - **常规小改/单模块/独立新功能**（只跑定向单测 + `py_compile` + `secret_scan.py`，不无差别跑全量）：
+    ```bash
+    cd trading && py -3.11 -m unittest tests/test_<target>.py -q
+    ```
+  - **仅当改动禁区/核心门禁/跨模块公共契约时**跑全量兜底：
+    ```bash
+    cd trading && py -3.11 -m unittest discover -s tests -q
+    ```
 - **跨端同步（Windows → VPS）**：VPS 使用独立 git 基线 `/home/ubuntu/trading`，**禁止**使用已废除的 `sync_pull_prod.py`，也不要把含敏感历史的分支推到公共远端。文件分发用 `scp` 时**必须按目标目录分别拷贝**（`scp` 传多文件参数会把父路径拍平，加 `-r` 也救不了），落地后逐文件对比 SHA1。
 - **标准上线顺序**：双端 `py_compile` → 测试通过 → 部署到 VPS → 若改禁区则 `guard.grant()` → 提交 → 重启服务（如需）。
 - **GitHub 私有仓库**：远端 `origin` 指向 `Zoupidan/crucible-quant-agent`（private），仅推送清洗后的干净 `main` 分支，不包含历史凭据对象或本地离线归档。
@@ -106,4 +111,4 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 | 4 | **压力费差值（Q010 未闭合）** | `cost_sensitivity` `fee_mult=2.5`（4 bps）与真实 taker（5 bps）差 1 bps/边；属禁区常数，改动需独立评估基线迁移。 |
 | 5 | **本地旧历史凭据处置** | 本机旧分支历史曾含过期 `.pem` / `agent.env` 记录（已随 `main` orphan 分支从 GitHub 彻底剥离）；仍建议定期核查线上与三方 API Key 轮换状态。 |
 
-最后更新：2026-11-20
+最后更新：2026-11-25
