@@ -48,9 +48,11 @@ class _BaseTempEnv(unittest.TestCase):
         self.d_state = self.tmp / "state"
         self.d_evo = self.tmp / "evolution"
         self.d_strat = self.tmp / "strategies"
+        self.d_bt = self.tmp / "backtests"
         self.d_state.mkdir(parents=True, exist_ok=True)
         self.d_evo.mkdir(parents=True, exist_ok=True)
         self.d_strat.mkdir(parents=True, exist_ok=True)
+        self.d_bt.mkdir(parents=True, exist_ok=True)
 
         self.state_file = self.d_state / "state.json"
         self.initial_state_bytes = json.dumps(
@@ -88,6 +90,7 @@ class _BaseTempEnv(unittest.TestCase):
             mock.patch.object(config, "D_STATE", self.d_state),
             mock.patch.object(config, "D_EVOLUTION", self.d_evo),
             mock.patch.object(config, "D_STRATEGIES", self.d_strat),
+            mock.patch.object(config, "D_BACKTESTS", self.d_bt),
             mock.patch.object(state, "D_STATE", self.d_state),
             mock.patch.object(state, "STATE_FILE", self.state_file),
             mock.patch.object(ceo_controls, "ORDERS_FILE", self.orders_file),
@@ -476,6 +479,72 @@ class TestPollOnceAndResilience(_BaseTempEnv):
             f"直接导入 tg_ceo_bridge 失败: stdout={proc.stdout!r} stderr={proc.stderr!r}",
         )
         self.assertIn("OK", proc.stdout)
+
+    def test_recent_6h_context_and_natural_prompt(self):
+        now_ts = time.time()
+        # 1) 创建 2 个 6 小时内的 c*-ctrl 目录与 1 个 >6 小时的旧目录
+        c1 = self.d_bt / "c15201-ctrl"
+        c2 = self.d_bt / "c15202-ctrl"
+        c_old = self.d_bt / "c15100-ctrl"
+        for d in (c1, c2, c_old):
+            d.mkdir(parents=True, exist_ok=True)
+
+        (c1 / "controlled.json").write_text(
+            json.dumps([
+                {"verdict": "pass", "why": ""},
+                {"verdict": "overfit", "why": "邻点不稳定"},
+            ]),
+            encoding="utf-8",
+        )
+        (c2 / "controlled.json").write_text(
+            json.dumps([
+                {"verdict": "insufficient", "why": "样本不足"},
+            ]),
+            encoding="utf-8",
+        )
+        (c_old / "controlled.json").write_text(
+            json.dumps([{"verdict": "pass"}, {"verdict": "pass"}]),
+            encoding="utf-8",
+        )
+        os.utime(c1, (now_ts - 600, now_ts - 600))
+        os.utime(c2, (now_ts - 3600, now_ts - 3600))
+        os.utime(c_old, (now_ts - 8 * 3600, now_ts - 8 * 3600))
+
+        # 2) 创建 audit.json：含 6 小时内事件与 >6 小时旧事件
+        t_recent_1 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 1200))
+        t_recent_2 = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 2400))
+        t_stale = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts - 9 * 3600))
+        (self.d_evo / "audit.json").write_text(
+            json.dumps([
+                {"action": "reject", "why": "旧数据超窗口", "at": t_stale},
+                {"action": "reject", "why": "年化频次不足", "at": t_recent_1},
+                {"action": "reject", "why": "年化频次不足", "at": t_recent_2},
+                {"action": "ladder_advance", "at": t_recent_1},
+            ], ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}):
+            ctx = bridge.collect_live_context(paths={"now_ts": now_ts})
+
+        r6 = ctx["recent_6h"]
+        self.assertEqual(r6["hours"], 6)
+        self.assertEqual(r6["cycles_tested"], 2)
+        self.assertEqual(r6["candidates"], 3)
+        self.assertEqual(r6["by_verdict"]["pass"], 1)
+        self.assertEqual(r6["by_verdict"]["overfit"], 1)
+        self.assertEqual(r6["by_verdict"]["insufficient"], 1)
+        self.assertEqual(r6["audit_actions"], {"reject": 2, "ladder_advance": 1})
+        self.assertEqual(r6["top_reject_reasons"], [{"reason": "年化频次不足", "count": 2}])
+
+        prompt = bridge._build_ceo_prompt("最近的情况如何，6小时的", ctx, "", [])
+        self.assertIn("recent_6h", prompt)
+        self.assertIn("年化频次不足", prompt)
+        # 验证自然口语分段指令、禁吐裸字段名，且不含生硬字数上限
+        self.assertIn("不要写成一整坨", prompt)
+        self.assertIn("严禁把内部 JSON 字段名", prompt)
+        self.assertNotIn("字数限制", prompt)
+        self.assertNotIn("字以内", prompt)
 
 
 if __name__ == "__main__":

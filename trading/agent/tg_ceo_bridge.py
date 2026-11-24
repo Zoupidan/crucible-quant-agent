@@ -76,6 +76,10 @@ def _d_strategies() -> Path:
     return Path(getattr(config, "D_STRATEGIES", _AGENT_DIR.parent / "strategies"))
 
 
+def _d_backtests() -> Path:
+    return Path(getattr(config, "D_BACKTESTS", _AGENT_DIR.parent / "backtests"))
+
+
 def _bot_token() -> str:
     return os.environ.get("TG_BOT_TOKEN", "").strip()
 
@@ -439,10 +443,106 @@ def _safe_section(fn, label: str, errors: Dict[str, str], default: Any) -> Any:
         return default
 
 
+def _parse_audit_ts(rec: Dict[str, Any]) -> Optional[float]:
+    """解析 audit.json 条目中的时间戳（支持 ts 数值/字符串 与 at 字符串）。"""
+    for key in ("ts", "at"):
+        val = rec.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)):
+            return float(val)
+        raw = str(val).strip()
+        if not raw:
+            continue
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(raw[:19], fmt).timestamp()
+            except ValueError:
+                pass
+        try:
+            return datetime.datetime.fromisoformat(raw).timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def _collect_recent_6h(
+    bt_dir: Path,
+    audit_file: Path,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """轻量只读汇总最近 6 小时的回测对照与终审审计事件。"""
+    now_val = time.time() if now_ts is None else float(now_ts)
+    cutoff = now_val - 6 * 3600
+
+    cycles_tested = 0
+    candidates = 0
+    by_verdict: Dict[str, int] = {"pass": 0, "overfit": 0, "insufficient": 0}
+
+    if bt_dir.exists():
+        for p in bt_dir.glob("c*-ctrl"):
+            try:
+                if not p.is_dir() or p.stat().st_mtime < cutoff:
+                    continue
+            except OSError:
+                continue
+            cycles_tested += 1
+            cf = p / "controlled.json"
+            if not cf.exists():
+                continue
+            data = state.read_json(cf, None)
+            if not isinstance(data, list):
+                continue
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                candidates += 1
+                v = str(item.get("verdict") or "missing").strip() or "missing"
+                by_verdict[v] = by_verdict.get(v, 0) + 1
+
+    audit_actions: Dict[str, int] = {}
+    reject_reason_counts: Dict[str, int] = {}
+    recs = state.read_json(audit_file, [])
+    if isinstance(recs, list):
+        tail = [r for r in recs[-300:] if isinstance(r, dict)]
+        for rec in tail:
+            ts_val = _parse_audit_ts(rec)
+            if ts_val is None or ts_val < cutoff:
+                continue
+            act = str(rec.get("action") or "unknown").strip() or "unknown"
+            audit_actions[act] = audit_actions.get(act, 0) + 1
+            if "reject" in act.lower():
+                why = str(rec.get("why") or rec.get("reason") or "").strip()
+                if why:
+                    short_why = why[:80]
+                    reject_reason_counts[short_why] = reject_reason_counts.get(short_why, 0) + 1
+
+    top_rejects = [
+        {"reason": k, "count": c}
+        for k, c in sorted(reject_reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    ]
+
+    return {
+        "hours": 6,
+        "cycles_tested": cycles_tested,
+        "candidates": candidates,
+        "by_verdict": by_verdict,
+        "audit_actions": audit_actions,
+        "top_reject_reasons": top_rejects,
+    }
+
+
 def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """只读汇总当前系统实时观测面，单节失败独立降级留痕。"""
     p = paths or {}
     ev_dir = Path(p.get("evolution_dir") or _d_evolution())
+    bt_dir = Path(p.get("backtests_dir") or _d_backtests())
+    audit_file = Path(p.get("audit_file") or (ev_dir / "audit.json"))
+    now_ts = p.get("now_ts")
     errors: Dict[str, str] = {}
 
     raw_state = _safe_section(state.load, "state", errors, {})
@@ -455,6 +555,13 @@ def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, An
         "population_size": len(raw_state.get("population") or []),
         "node": raw_state.get("node"),
     }
+
+    recent_6h = _safe_section(
+        lambda: _collect_recent_6h(bt_dir, audit_file, now_ts=now_ts),
+        "recent_6h",
+        errors,
+        {},
+    )
 
     st = _safe_section(lambda: stats.collect(raw_state), "stats", errors, {})
     if not isinstance(st, dict):
@@ -562,6 +669,7 @@ def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, An
     return {
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "state": state_summary,
+        "recent_6h": recent_6h,
         "stats": stats_summary,
         "relax_ladder": ladder_summary,
         "pending_board_requests": pending_board,
@@ -820,35 +928,40 @@ def _build_ceo_prompt(
     reply_to_text: str,
     recent_turns: List[Dict[str, Any]],
 ) -> str:
-    ctx_json = json.dumps(live_ctx, ensure_ascii=False, default=str)[:7500]
+    ctx_json = json.dumps(live_ctx, ensure_ascii=False, default=str)[:8500]
     turns_json = json.dumps(recent_turns[-4:], ensure_ascii=False, default=str)[:1800]
     reply_ctx = reply_to_text[:600] if reply_to_text else ""
 
     return (
-        "你是本量化研究系统的 CEO，正在 Telegram 董事会群内与老板（董事会）实时对话并按授权执行指令。\n"
-        "【严厉口径与反编造纪律】\n"
-        "1. 只能引用下方「实时系统事实」中明确出现的数字、状态与条目，严禁猜测或编造任何数据。\n"
-        "2. 严格区分口径：\n"
-        "   - window_24h（control 邻点稳健性对照）!= final_gate（终审门：锁定集/DSR/频次/成本安全轨）；\n"
-        "   - window_24h（滚动24h）!= cost_period（上一个完整日报周期 08:00->08:00）!= "
-        "trials_daily_summary/research_output_summary（近30天）!= llm_health_summary（进程启动以来）；\n"
-        "   - 算力账按 DeepSeek 官方 API 定价折算（usd 峰值 / off_peak_usd 错峰半价 / cache_saved_usd 缓存命中节省），"
-        "实付为订阅月费，不可混为一谈；\n"
-        "   - 21 个禁区文件对 self_improve 绝对只读，不可越权承诺直接改禁区。\n"
-        "3. 中文大白话直接回答重点，不写官话套话。\n\n"
+        "你是老板的量化研发合伙人兼系统 CEO，正在 Telegram 群里像真人一样直接跟老板对话并执行明确指令。\n\n"
+        "【说话方式（最重要）】\n"
+        "1. 像真人合伙人在 Telegram 聊天，不要写八股文、公文式汇报，也不要刻意凑字数或卡字数。\n"
+        "2. 问得简单就简短答；需要展开说明时，用简短自然的 2~4 个段落并适当空行分段，绝对不要写成一整坨密密麻麻的字墙。\n"
+        "3. 只回答老板问到的事：例如老板问最近 6 小时情况，就重点讲最近 6 小时的推进轮次、候选结果和主要卡点；"
+        "老板没问算力花销、模型健康度或 30 天历史旧账，就不要主动背诵这些无关流水账。\n"
+        "4. 严禁把内部 JSON 字段名、代码标识或日志标签直接吐给老板（例如不要出现 control_to_gate_gap、"
+        "ladder_blocked_需要董事会、strategy_factor_reject、window_24h、final_gate、recent_6h、cost_period、"
+        "dsr_p99、完整精确秒级时间戳或四位小数），全部翻译成通俗自然的大白话（如「过去6小时跑了多少轮、"
+        "多少个通过初步稳健性对照、主要卡在收益率不够或被终审门打回」）。\n\n"
+        "【事实底线】\n"
+        "- 只说下方实时数据里确实存在的事实和数字，绝不编造；但不要动不动机械重复「没有xx口径」「数据不可读」这类免责套话，"
+        "除非确实缺数据且直接影响回答老板的问题。\n"
+        "- 绝不把「初步邻点稳健性对照通过」说成「通过终审正式入库」。\n"
+        "- 若老板问及算力费用，再按 DeepSeek 官方定价（峰值/错峰半价/缓存节省）与订阅月费区分说明。\n"
+        "- 21 个禁区文件对自愈执行层只读，涉及禁区改动只能转人工审批，不可越权承诺直接改。\n\n"
         "【动作触发约束】\n"
-        "- 仅当老板明确下达「批准/驳回董事会申请、派发代码修复、下发研究任务或暂停参数搜索」指令时，"
+        "- 只有当老板明确下达「批准/驳回董事会申请、派发代码修复、下发研究任务或暂停参数搜索」指令时，"
         "才在 actions 中放入动作；普通问答、状态询问、分析讨论必须设 \"actions\": []！\n"
         "- 允许的 4 种 action schema：\n"
         '  1) {"type": "board_approve", "req_id": "...", "item": "..."}\n'
         '  2) {"type": "board_reject", "req_id": "...", "item": "...", "note": "..."}\n'
         '  3) {"type": "dispatch_self_improve", "task": "...", "files_hint": "...", "severity": "P0|P1|P2"}\n'
         '  4) {"type": "dispatch_user_task", "task": "...", "directive": "..."}\n\n'
-        f"【实时系统事实】\n{ctx_json}\n\n"
-        + (f"【老板回复的原消息（最多600字）】\n{reply_ctx}\n\n" if reply_ctx else "")
+        f"【实时系统数据（仅作内部参考，回答时请转译为人话）】\n{ctx_json}\n\n"
+        + (f"【老板回复的原消息】\n{reply_ctx}\n\n" if reply_ctx else "")
         + f"【近期对话（最多4轮）】\n{turns_json}\n\n"
         f"【老板当前消息】\n{user_text}\n\n"
-        '严格只输出 JSON：{"reply": "给老板的回复正文", "actions": []}'
+        '严格只输出 JSON：{"reply": "给老板的自然分段回复", "actions": []}'
     )
 
 
