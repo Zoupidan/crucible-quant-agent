@@ -2,6 +2,7 @@
 """D-141: Telegram 董事会 <-> CEO 对话桥全离线测试套件（零真实网络套接字）。"""
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import logging
@@ -26,6 +27,7 @@ for _p in (str(_AGENT_DIR), str(_NODES_DIR)):
 os.environ.setdefault("DSH_TEST_MODE", "1")
 
 import board_request  # noqa: E402
+import ceo_controls  # noqa: E402
 import config  # noqa: E402
 import guard  # noqa: E402
 import llm  # noqa: E402
@@ -87,12 +89,15 @@ class _BaseTempEnv(unittest.TestCase):
             mock.patch.object(config, "D_STRATEGIES", self.d_strat),
             mock.patch.object(state, "D_STATE", self.d_state),
             mock.patch.object(state, "STATE_FILE", self.state_file),
+            mock.patch.object(ceo_controls, "ORDERS_FILE", self.orders_file),
             mock.patch.object(guard, "PROPOSAL_FILE", self.zone_file),
             mock.patch.object(guard, "AUDIT_FILE", self.audit_file),
         ]
         for p in self._patches:
             p.start()
 
+        # 防止先序测试（如 test_d132c_ladder_approval.py）遗留对 board_request.pending 的猴补丁
+        importlib.reload(board_request)
         relax_ladder.clear_cache()
 
     def tearDown(self):
@@ -246,6 +251,17 @@ class TestBoardActionsAndRouting(_BaseTempEnv):
         )
         self.assertIn("已驳回", rec_item[0])
         self.assertEqual(len(board_request.pending()), 0)
+
+        # 缺有效 id 的脏记录绝不调用 board_request.approve("")
+        with mock.patch.object(board_request, "approve") as m_app:
+            rec_noid, aud_noid = bridge.execute_actions(
+                [{"type": "board_approve", "req_id": "", "item": "LADDER_2"}],
+                pending_list=[{"item": "LADDER_2"}],
+                sender_label="boss",
+            )
+        m_app.assert_not_called()
+        self.assertIn("缺少有效 id", rec_noid[0])
+        self.assertEqual(aud_noid[0]["reason"], "missing_id")
 
     def test_dispatch_self_improve_allowed_vs_forbidden(self):
         # 1) 允许的工程白名单文件 stats.py -> 写入 audit_hotfixes.json

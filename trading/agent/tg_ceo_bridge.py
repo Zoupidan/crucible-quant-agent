@@ -682,8 +682,12 @@ def execute_actions(
                 audits.append({"at": ts_str, "type": atype, "ok": False, "reason": reason, "actor": actor})
                 continue
 
-            tid = str(target.get("id") or "")
-            titem = str(target.get("item") or "")
+            tid = str(target.get("id") or "").strip()
+            titem = str(target.get("item") or "").strip()
+            if not tid:
+                receipts.append(f"⚠️ 待批申请缺少有效 id（item={titem or '-'}），未执行批复。")
+                audits.append({"at": ts_str, "type": atype, "req_id": "", "item": titem, "ok": False, "reason": "missing_id", "actor": actor})
+                continue
             if atype == "board_approve":
                 ok = bool(board_request.approve(tid, by=actor))
                 if ok:
