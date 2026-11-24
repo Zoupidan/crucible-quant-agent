@@ -330,6 +330,114 @@ class TestBoardActionsAndRouting(_BaseTempEnv):
         self.assertEqual(tasks[1]["directive"], "pause_param_search")
         self.assertEqual(tasks[1]["days"], 3.0)
 
+    def test_zone_proposal_reject_and_approve(self):
+        # 1) 空队列安全返回
+        rec_empty, aud_empty = bridge.execute_actions(
+            [{"type": "zone_proposal_reject"}],
+            sender_label="boss",
+        )
+        self.assertIn("pending=0", rec_empty[0])
+        self.assertFalse(aud_empty[0]["ok"])
+        self.assertEqual(aud_empty[0]["reason"], "empty")
+
+        # 2) 写入 3 条待裁定禁区提案：其中 CR-2026-11-25-01 跨 2 个文件，CR-2026-11-25-02 占 1 个文件
+        self.zone_file.write_text(
+            json.dumps(
+                {
+                    "proposals": [
+                        {
+                            "file": "daily_report.py",
+                            "why": "[CR-2026-11-25-01] 修复日报汇总渲染",
+                            "cycle": 15200,
+                            "at": "2026-11-25 06:00:00",
+                            "status": "pending",
+                        },
+                        {
+                            "file": "config.py",
+                            "why": "[CR-2026-11-25-01] 修复日报汇总渲染",
+                            "cycle": 15200,
+                            "at": "2026-11-25 06:00:00",
+                            "status": "pending",
+                        },
+                        {
+                            "file": "llm.py",
+                            "why": "[CR-2026-11-25-02] 调整超时重试",
+                            "cycle": 15201,
+                            "at": "2026-11-25 06:05:00",
+                            "status": "pending",
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # 3) 多条不同提案且无指明 -> 拒绝猜测
+        rec_amb, aud_amb = bridge.execute_actions(
+            [{"type": "zone_proposal_reject", "proposal_id": "", "file": ""}],
+            reply_to_text="收到",
+            sender_label="boss",
+        )
+        self.assertIn("无法确定目标", rec_amb[0])
+        self.assertFalse(aud_amb[0]["ok"])
+        self.assertEqual(aud_amb[0]["reason"], "ambiguous")
+
+        # 4) 按 proposal_id="CR-2026-11-25-01" 批量驳回关联的 2 个文件
+        rec_batch, aud_batch = bridge.execute_actions(
+            [{"type": "zone_proposal_reject", "proposal_id": "CR-2026-11-25-01", "note": "暂不动日报与配置"}],
+            sender_label="boss",
+        )
+        self.assertIn("已驳回禁区提案", rec_batch[0])
+        self.assertIn("daily_report.py", rec_batch[0])
+        self.assertIn("config.py", rec_batch[0])
+        self.assertTrue(aud_batch[0]["ok"])
+
+        zp_after_reject = json.loads(self.zone_file.read_text(encoding="utf-8"))["proposals"]
+        self.assertEqual(zp_after_reject[0]["status"], "rejected")
+        self.assertEqual(zp_after_reject[1]["status"], "rejected")
+        self.assertEqual(zp_after_reject[0]["reject_reason"], "暂不动日报与配置")
+        self.assertEqual(zp_after_reject[2]["status"], "pending")
+
+        # 5) 仅剩 1 条 pending (CR-2026-11-25-02) 时：先验 reply_to_text 命中，再验单条 pending 兜底
+        # 先加回一条别的 pending 测 reply_to_text 精确命中 llm.py
+        zp_after_reject.append({
+            "file": "deliver.py",
+            "why": "[CR-2026-11-25-03] 交付包检查",
+            "cycle": 15202,
+            "at": "2026-11-25 06:08:00",
+            "status": "pending",
+        })
+        self.zone_file.write_text(json.dumps({"proposals": zp_after_reject}, ensure_ascii=False), encoding="utf-8")
+
+        rec_rt, aud_rt = bridge.execute_actions(
+            [{"type": "zone_proposal_reject", "proposal_id": "", "file": "", "note": "先不改交付"}],
+            reply_to_text="🚧 禁区提案 [CR-2026-11-25-03] deliver.py 申请",
+            sender_label="boss",
+        )
+        self.assertIn("已驳回禁区提案", rec_rt[0])
+        self.assertIn("CR-2026-11-25-03", rec_rt[0])
+        self.assertTrue(aud_rt[0]["ok"])
+
+        # 6) 现在只剩 CR-2026-11-25-02 一条 pending：测试单条兜底 + zone_proposal_approve 绝不调 guard.grant 且不写 audit_hotfixes.json
+        hotfix_file = self.d_evo / "audit_hotfixes.json"
+        self.assertFalse(hotfix_file.exists())
+        with mock.patch.object(guard, "grant") as m_grant:
+            rec_app, aud_app = bridge.execute_actions(
+                [{"type": "zone_proposal_approve", "proposal_id": "", "file": "", "note": "同意人工跟进"}],
+                sender_label="boss",
+            )
+        m_grant.assert_not_called()
+        self.assertFalse(hotfix_file.exists(), "zone_proposal_approve 绝不能写入 audit_hotfixes.json")
+        self.assertIn("approved_manual", json.dumps(
+            json.loads(self.zone_file.read_text(encoding="utf-8"))["proposals"][2]
+        ))
+        self.assertIn("不会自动派给 self_improve", rec_app[0])
+        self.assertTrue(aud_app[0]["ok"])
+        final_row = json.loads(self.zone_file.read_text(encoding="utf-8"))["proposals"][2]
+        self.assertEqual(final_row["status"], "approved_manual")
+        self.assertEqual(final_row["approve_note"], "同意人工跟进")
+
 
 class TestPollOnceAndResilience(_BaseTempEnv):
     def test_poll_once_flow_stale_typing_chunking_and_state_immutability(self):
@@ -541,10 +649,21 @@ class TestPollOnceAndResilience(_BaseTempEnv):
         self.assertIn("recent_6h", prompt)
         self.assertIn("年化频次不足", prompt)
         # 验证自然口语分段指令、禁吐裸字段名，且不含生硬字数上限
-        self.assertIn("不要写成一整坨", prompt)
-        self.assertIn("严禁把内部 JSON 字段名", prompt)
+        self.assertIn("初筛过了一半多", prompt)
+        self.assertIn("赚得太薄", prompt)
+        self.assertIn("绝不出现裸 JSON 字段名", prompt)
         self.assertNotIn("字数限制", prompt)
         self.assertNotIn("字以内", prompt)
+
+        # 验证 handle_message 走 worker 档 + temperature=0.6（避免 supervisor 审计腔后缀与高延迟）
+        with mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
+             mock.patch.object(llm, "chat_json", return_value={"reply": "这6小时跑了两轮，还在磨。", "actions": []}) as m_chat:
+            res = bridge.handle_message("最近的情况如何，6小时的")
+        self.assertEqual(res["reply"], "这6小时跑了两轮，还在磨。")
+        _, kwargs = m_chat.call_args
+        self.assertEqual(kwargs.get("tier"), "worker")
+        self.assertAlmostEqual(float(kwargs.get("temperature")), 0.6, places=3)
+        self.assertEqual(kwargs.get("max_tokens"), 1400)
 
 
 if __name__ == "__main__":

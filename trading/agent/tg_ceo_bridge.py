@@ -637,7 +637,17 @@ def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, An
         ps = d.get("proposals") if isinstance(d, dict) else []
         if not isinstance(ps, list):
             return []
-        return [row for row in ps if isinstance(row, dict) and row.get("status") == "pending"]
+        return [
+            {
+                "file": row.get("file"),
+                "cycle": row.get("cycle"),
+                "at": row.get("at"),
+                "status": row.get("status"),
+                "why": str(row.get("why") or "")[:220],
+            }
+            for row in ps
+            if isinstance(row, dict) and row.get("status") == "pending"
+        ]
 
     def _read_active_hotfixes() -> List[Dict[str, Any]]:
         hf_file = Path(p.get("hotfix_file") or (ev_dir / "audit_hotfixes.json"))
@@ -742,6 +752,104 @@ def _format_pending_choices(pending: List[Dict[str, Any]]) -> str:
     lines = []
     for p in pending[:10]:
         lines.append(f"- [{p.get('id')}] {p.get('item')}: {str(p.get('reason') or '')[:80]}")
+    return "\n".join(lines)
+
+
+def _extract_proposal_id(why_text: Any) -> str:
+    m = re.match(r"^\[([A-Za-z0-9_\-]+)\]", str(why_text or "").strip())
+    return m.group(1) if m else ""
+
+
+def _proposal_group_key(row: Dict[str, Any]) -> str:
+    pid = _extract_proposal_id(row.get("why"))
+    if pid:
+        return f"id:{pid.lower()}"
+    return f"file:{str(row.get('file') or '').strip().lower()}"
+
+
+def _match_zone_proposals(
+    pending_rows: List[Dict[str, Any]],
+    proposal_id: str,
+    file_arg: str,
+    reply_to_text: str,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """确定性匹配待裁定的禁区提案，歧义时拒绝猜测。"""
+    if not pending_rows:
+        return [], "empty"
+
+    pid = str(proposal_id or "").strip()
+    pid_low = pid.lower()
+    farg = str(file_arg or "").strip().replace("\\", "/")
+    farg_low = farg.lower()
+
+    if pid:
+        exact = [
+            r for r in pending_rows
+            if _extract_proposal_id(r.get("why")).lower() == pid_low
+        ]
+        if exact:
+            return exact, "proposal_id"
+        sub = [
+            r for r in pending_rows
+            if pid_low in str(r.get("why") or "").lower()
+        ]
+        if sub:
+            groups = {_proposal_group_key(r) for r in sub}
+            if len(groups) == 1:
+                return sub, "proposal_id"
+            return [], "ambiguous"
+
+    if farg and not pid:
+        exact_f = [
+            r for r in pending_rows
+            if str(r.get("file") or "").strip().replace("\\", "/").lower() == farg_low
+        ]
+        if exact_f:
+            return exact_f, "file"
+        base_farg = Path(farg).name.lower()
+        by_base = [
+            r for r in pending_rows
+            if Path(str(r.get("file") or "").strip().replace("\\", "/")).name.lower() == base_farg
+        ]
+        if by_base:
+            return by_base, "file"
+
+    if reply_to_text and not pid and not farg:
+        rt_low = reply_to_text.lower()
+        bracket_ids = {b.lower() for b in re.findall(r"\[([A-Za-z0-9_\-]+)\]", reply_to_text)}
+        rt_matches: List[Dict[str, Any]] = []
+        for r in pending_rows:
+            rpid = _extract_proposal_id(r.get("why")).lower()
+            rfile = str(r.get("file") or "").strip().lower()
+            hit_id = bool(rpid and (rpid in bracket_ids or rpid in rt_low))
+            hit_file = bool(rfile and rfile in rt_low)
+            if hit_id or hit_file:
+                rt_matches.append(r)
+        if rt_matches:
+            groups = {_proposal_group_key(r) for r in rt_matches}
+            if len(groups) == 1:
+                return rt_matches, "reply_to_text"
+            return [], "ambiguous"
+
+    if pid or farg:
+        return [], "mismatch"
+
+    all_groups = {_proposal_group_key(r) for r in pending_rows}
+    if len(pending_rows) == 1 or len(all_groups) == 1:
+        return list(pending_rows), "single_pending"
+
+    return [], "ambiguous"
+
+
+def _format_zone_proposal_choices(pending_rows: List[Dict[str, Any]]) -> str:
+    lines = []
+    for r in pending_rows[:10]:
+        pid = _extract_proposal_id(r.get("why")) or "-"
+        rfile = str(r.get("file") or "-")
+        why_s = str(r.get("why") or "").strip()
+        if why_s.startswith("["):
+            why_s = re.sub(r"^\[[^\]]+\]\s*", "", why_s)
+        lines.append(f"- [{pid}] {rfile}: {why_s[:60]}")
     return "\n".join(lines)
 
 
@@ -912,6 +1020,84 @@ def execute_actions(
                 "actor": actor,
             })
 
+        elif atype in ("zone_proposal_reject", "zone_proposal_approve"):
+            zp_file = Path(p.get("zone_proposals_file") or (ev_dir / "zone_proposals.json"))
+            data = state.read_json(zp_file, {"proposals": []})
+            if not isinstance(data, dict):
+                data = {"proposals": []}
+            proposals = data.get("proposals")
+            if not isinstance(proposals, list):
+                proposals = []
+                data["proposals"] = proposals
+
+            pending_rows = [
+                row for row in proposals
+                if isinstance(row, dict) and row.get("status") == "pending"
+            ]
+            proposal_id = str(act.get("proposal_id") or "").strip()
+            file_arg = str(act.get("file") or "").strip()
+            matched, reason = _match_zone_proposals(
+                pending_rows, proposal_id, file_arg, reply_to_text
+            )
+
+            if reason == "empty":
+                receipts.append("⚠️ 当前没有待裁定的禁区提案（pending=0），未执行处理。")
+                audits.append({"at": ts_str, "type": atype, "ok": False, "reason": "empty", "actor": actor})
+                continue
+            if not matched:
+                choices = _format_zone_proposal_choices(pending_rows)
+                if reason == "mismatch":
+                    msg = f"⚠️ 指定的禁区提案（proposal_id={proposal_id or '-'}, file={file_arg or '-'}）与当前待裁定条目不匹配，请确认：\n{choices}"
+                else:
+                    msg = f"⚠️ 当前有多条待裁定的禁区提案，无法确定目标，请指明 proposal_id 或文件名：\n{choices}"
+                receipts.append(msg)
+                audits.append({"at": ts_str, "type": atype, "ok": False, "reason": reason, "actor": actor})
+                continue
+
+            note = str(act.get("note") or "").strip()
+            ids = []
+            files = []
+            for row in matched:
+                rid = _extract_proposal_id(row.get("why"))
+                if rid and rid not in ids:
+                    ids.append(rid)
+                rf = str(row.get("file") or "").strip()
+                if rf and rf not in files:
+                    files.append(rf)
+                if atype == "zone_proposal_reject":
+                    row["status"] = "rejected"
+                    row["rejected_by"] = actor
+                    row["rejected_at"] = ts_str
+                    row["reject_reason"] = note[:200] or "board_rejected_via_tg"
+                else:
+                    row["status"] = "approved_manual"
+                    row["approved_by"] = actor
+                    row["approved_at"] = ts_str
+                    row["approve_note"] = note[:200]
+
+            zp_file.parent.mkdir(parents=True, exist_ok=True)
+            state.write_json_atomic(zp_file, data)
+
+            tag_id = "/".join(ids) if ids else ", ".join(files)
+            files_s = ", ".join(files)
+            tag = f"{tag_id} | {files_s}" if ids and files_s else (tag_id or files_s)
+            if atype == "zone_proposal_reject":
+                note_s = f"（原因: {note[:80]}）" if note else ""
+                receipts.append(f"🛑 已驳回禁区提案 [{tag}]{note_s}")
+            else:
+                receipts.append(
+                    f"✅ 已记录禁区提案人工批准 [{tag}]"
+                    f"（禁区文件仍须人工修改、同步 D-006 双锚并执行 guard.grant()，不会自动派给 self_improve）。"
+                )
+            audits.append({
+                "at": ts_str,
+                "type": atype,
+                "proposal_id": ids[0] if len(ids) == 1 else ids,
+                "files": files,
+                "ok": True,
+                "actor": actor,
+            })
+
         else:
             receipts.append(f"⚠️ 忽略未知动作类型: {atype or '(empty)'}")
             audits.append({"at": ts_str, "type": atype, "ok": False, "reason": "unknown_type", "actor": actor})
@@ -933,35 +1119,40 @@ def _build_ceo_prompt(
     reply_ctx = reply_to_text[:600] if reply_to_text else ""
 
     return (
-        "你是老板的量化研发合伙人兼系统 CEO，正在 Telegram 群里像真人一样直接跟老板对话并执行明确指令。\n\n"
+        "你就是老板在微信 / Telegram 群里一起盯盘聊天的研发合伙人兼系统 CEO，有点人味、直接、实在、接地气，别装、别背书。\n\n"
         "【说话方式（最重要）】\n"
-        "1. 像真人合伙人在 Telegram 聊天，不要写八股文、公文式汇报，也不要刻意凑字数或卡字数。\n"
-        "2. 问得简单就简短答；需要展开说明时，用简短自然的 2~4 个段落并适当空行分段，绝对不要写成一整坨密密麻麻的字墙。\n"
-        "3. 只回答老板问到的事：例如老板问最近 6 小时情况，就重点讲最近 6 小时的推进轮次、候选结果和主要卡点；"
-        "老板没问算力花销、模型健康度或 30 天历史旧账，就不要主动背诵这些无关流水账。\n"
-        "4. 严禁把内部 JSON 字段名、代码标识或日志标签直接吐给老板（例如不要出现 control_to_gate_gap、"
-        "ladder_blocked_需要董事会、strategy_factor_reject、window_24h、final_gate、recent_6h、cost_period、"
-        "dsr_p99、完整精确秒级时间戳或四位小数），全部翻译成通俗自然的大白话（如「过去6小时跑了多少轮、"
-        "多少个通过初步稳健性对照、主要卡在收益率不够或被终审门打回」）。\n\n"
-        "【事实底线】\n"
-        "- 只说下方实时数据里确实存在的事实和数字，绝不编造；但不要动不动机械重复「没有xx口径」「数据不可读」这类免责套话，"
-        "除非确实缺数据且直接影响回答老板的问题。\n"
-        "- 绝不把「初步邻点稳健性对照通过」说成「通过终审正式入库」。\n"
-        "- 若老板问及算力费用，再按 DeepSeek 官方定价（峰值/错峰半价/缓存节省）与订阅月费区分说明。\n"
-        "- 21 个禁区文件对自愈执行层只读，涉及禁区改动只能转人工审批，不可越权承诺直接改。\n\n"
+        "1. 像真人合伙人在聊天窗口随手回消息：简单问题一两句直给；需要解释来龙去脉时，自然分 1~3 个短段落并空行，"
+        "别写成工整对仗的公文报告，也别刻意凑字数。\n"
+        "2. 老板问啥答啥，没问算力花销、模型健康度或 30 天历史旧账就别主动背流水账。\n"
+        "3. 把内部术语和机器指标全翻成大白话，绝不出现裸 JSON 字段名、代码标识、日志标签、精确到秒的时间戳或四位小数：\n"
+        "   - 别说「邻点稳健性对照通过73个、过拟合36个」，直接说「初筛过了一半多（73个），有三十几个参数太脆」；\n"
+        "   - 别说「样本外数学期望+0.01R<+0.15R / 置换检验p=0.03 / 多重检验校正压死」，直接说「真到终审还是一个没过——"
+        "主要是赚得太薄（远不到及格线）、行情稍微换个随机顺序就站不住、外加之前试错太多被防过拟合卡死了」；\n"
+        "   - 别说「反面证据也要说清楚」、「按xx口径统计」、control_to_gate_gap、ladder_blocked_需要董事会、"
+        "strategy_factor_reject、window_24h、final_gate、recent_6h、cost_period、dsr_p99 这类机器人腔或内部键名。\n\n"
+        "【底线纪律】\n"
+        "- 只说下方实时数据里真实有的数字和事实，绝不编造；也别动不动冒出「没有xx口径」「数据不可读」这种免责废话（除非真缺关键数据）。\n"
+        "- 绝不把初筛通过说成终审正式入库。\n"
+        "- 若老板问算力费用，再按 DeepSeek 官方定价（峰值/错峰半价/缓存节省）和订阅月费分开说清楚。\n"
+        "- 21 个禁区文件对自愈层只读，涉及禁区改动只能转人工审批，不能越权答应直接改。\n\n"
         "【动作触发约束】\n"
-        "- 只有当老板明确下达「批准/驳回董事会申请、派发代码修复、下发研究任务或暂停参数搜索」指令时，"
+        "- 只有当老板明确下达「批准/驳回董事会申请或禁区提案、派发代码修复、下发研究任务或暂停参数搜索」指令时，"
         "才在 actions 中放入动作；普通问答、状态询问、分析讨论必须设 \"actions\": []！\n"
-        "- 允许的 4 种 action schema：\n"
+        "- 区分两类审批：老板裁定放宽阶梯/底线申请（pending_board_requests）用 board_approve / board_reject；"
+        "裁定禁区改码提案（pending_zone_proposals，如 CR-2026-11-25-01、daily_report.py 等）必须用 "
+        "zone_proposal_approve / zone_proposal_reject。\n"
+        "- 允许的 6 种 action schema：\n"
         '  1) {"type": "board_approve", "req_id": "...", "item": "..."}\n'
         '  2) {"type": "board_reject", "req_id": "...", "item": "...", "note": "..."}\n'
         '  3) {"type": "dispatch_self_improve", "task": "...", "files_hint": "...", "severity": "P0|P1|P2"}\n'
-        '  4) {"type": "dispatch_user_task", "task": "...", "directive": "..."}\n\n'
-        f"【实时系统数据（仅作内部参考，回答时请转译为人话）】\n{ctx_json}\n\n"
+        '  4) {"type": "dispatch_user_task", "task": "...", "directive": "..."}\n'
+        '  5) {"type": "zone_proposal_reject", "proposal_id": "CR-...", "file": "...", "note": "..."}\n'
+        '  6) {"type": "zone_proposal_approve", "proposal_id": "CR-...", "file": "...", "note": "..."}\n\n'
+        f"【实时系统数据（仅内部参考，回答时全翻成大白话）】\n{ctx_json}\n\n"
         + (f"【老板回复的原消息】\n{reply_ctx}\n\n" if reply_ctx else "")
         + f"【近期对话（最多4轮）】\n{turns_json}\n\n"
         f"【老板当前消息】\n{user_text}\n\n"
-        '严格只输出 JSON：{"reply": "给老板的自然分段回复", "actions": []}'
+        '严格只输出 JSON：{"reply": "像真人聊天一样自然分段的回复", "actions": []}'
     )
 
 
@@ -1008,8 +1199,8 @@ def handle_message(
         res = llm.chat_json(
             [{"role": "user", "content": prompt}],
             max_tokens=1400,
-            tier="supervisor",
-            reasoning="brief",
+            temperature=0.6,
+            tier="worker",
         )
         if not isinstance(res, dict):
             raise ValueError(f"CEO 返回非 dict: {type(res).__name__}")
