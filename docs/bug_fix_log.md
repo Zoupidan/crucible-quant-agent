@@ -7215,3 +7215,15 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **提交**：本地 `9c0a4ec`+`21cb18c`；VPS `f061fe6`。
 - **回滚点**：tag `pre-d149b`、`pre-d149-pooled`；VPS `/home/ubuntu/backup_d149_20261126/`。
 - **风险/未闭合**：高相关簇等权合并功效近 0，逆协方差加权或去 β 需另做负对照；canary/positive_control 走新路径未逐条断言；重跑成员耗算力。
+
+
+---
+
+## [2026-11-26] D-150 LADDER_5 批准撤销（relax_ladder DSR p99 旁路过宽）
+
+- **现象/根因**：线上 relax_ladder 处 level 5 且董事会批准 `LADDER_5`，`dsr_pass` 走「观测 Sharpe ≥ 入场前历史 p99 快照」旁路（`relax_ladder.py:801-833`），线上 p99=2.97；07:34 一个 Sharpe 3.98 候选借此过 DSR（后被其他门拒）。该旁路是 D-147 前 DSR 构造性不可达时的应急，D-147 修正口径后它比正确门槛宽得多，且不考虑样本长度。
+- **修法**：[`board_request.py`](../trading/agent/board_request.py) 原无撤销接口（注释称批准等同永久），新增 `revoke(req_id_or_item, by, note)`：approved→revoked，留 `revoked_at`/`by`/`note` 并保留原批准字段；`is_approved` 对 revoked 返回 False；digest 增 `n_revoked`/`revoked_items`。`scripts/revoke_ladder5.py` 一次性运维脚本。方向为收紧，不是放宽；用户授权最高负责人自主决策。
+- **验收**：`test_d150_board_revoke.py` 6 例（含 level=5 撤回后 `dsr_pass` 回到 p≤0.05 逐值比对）；全量 1770 OK。VPS 07:43 部署，revoke 返回 True，`is_approved(LADDER_5)=False`，重启后三服务 active。
+- **提交**：本地 `2120480`。
+- **回滚点**：恢复 `/home/ubuntu/backup_d150_20261126/ceo_orders.json` 即恢复批准（同目录备份 `board_request.py`）。
+- **风险/未闭合**：阶梯仍处 level 5/6 终态标记；单标的 SR<3 难过 DSR，依赖簇级路径；是否 unlock 阶梯待线上数据。

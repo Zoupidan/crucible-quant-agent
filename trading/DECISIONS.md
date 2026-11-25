@@ -5507,3 +5507,23 @@ D-149a：`test_d149_self_improve_api_codegen.py` 5 条。D-149b：负对照 ρ=0
 ① 线上 `LLM_PROVIDER=opencode_go` 时，其他节点的 `llm.chat` 在 `self_improve` 运行前仍会尝试 CLI；② 沙箱可用内建函数很少；③ 等权合并在高相关簇里功效接近 0，逆协方差加权或去 β 需另做负对照；④ canary 与 positive_control 走新路径未逐条断言；⑤ 重跑成员消耗算力。
 ### 5. 回滚
 tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261126/`。
+
+---
+
+## 111. D-150（2026-11-26）— 撤销董事会 LADDER_5 批准（关闭 relax_ladder DSR 旁路）
+
+**授权来源**：用户授权最高负责人自主决策（本项为收紧，不是放宽）。**提交**：本地 `2120480`；VPS 2026-11-26 07:43 部署。
+**改动范围**：`trading/agent/board_request.py`（新增 `revoke`）、新测试 `trading/tests/test_d150_board_revoke.py`、一次性运维脚本 `scripts/revoke_ladder5.py`。
+
+### 1. 裁定
+① **发现**：线上 relax_ladder 处 level 5 且董事会已批准 `LADDER_5`，`dsr_pass` 走「观测 Sharpe ≥ 入场前历史 p99 快照」旁路（`relax_ladder.py:801-833`），线上 p99=2.97；07:34 一个 Sharpe 3.98 的候选借此过了 DSR（后被其他门拒绝）。
+② **根因**：该旁路是 D-147 前 DSR 构造性不可达时的应急手段；D-147 修正口径后，它比正确门槛宽得多，且不考虑样本长度。
+③ **处置**：`board_request.py` 原无撤销接口（注释称批准等同永久）。新增 `revoke(req_id_or_item, by, note)`：`approved`→`revoked`，留 `revoked_at`/`revoked_by`/`note`，并保留原批准字段；`is_approved` 对 revoked 返回 False；digest 增 `n_revoked`/`revoked_items`。
+### 2. 验收
+`test_d150_board_revoke.py` 6 例（含 level=5 撤回后 `dsr_pass` 回到 p≤0.05 逐值比对）；全量 1770 tests OK。VPS 07:43 部署，执行 revoke 返回 True，`is_approved(LADDER_5)=False`，重启后三服务 active。
+### 3. 明确不做
+不改 DSR p 阈值、不改 relax_ladder 其余逻辑、不 unlock 阶梯。
+### 4. 已知未闭合
+① 阶梯仍处 level 5/6 终态标记；② 单标的 SR<3 难过 DSR，依赖簇级路径（D-149b）；③ 是否 unlock 阶梯待线上数据。
+### 5. 回滚
+恢复 VPS 备份 `/home/ubuntu/backup_d150_20261126/ceo_orders.json` 即恢复批准（同目录另存 `board_request.py`）。
