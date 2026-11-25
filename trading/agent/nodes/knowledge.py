@@ -645,16 +645,41 @@ def _render_research_briefs_section(briefs):
 
 
 def run(state, ctx):
-    # ── 组合结构合规扫描（2026-09-12 新增；模块 agent/combo_structure.py）────────
+    # ── 组合结构合规扫描（2026-09-12 新增；D-143b 指纹缓存避免同 population 重复扫）────
     struct_note = ""
     try:
         import combo_structure
-        _findings = combo_structure.scan_population()
-        if _findings:
-            _wrote = combo_structure.upsert_knowledge(_findings, state.get("cycle", 0))
-            struct_note = combo_structure.digest(_findings)
-            if _wrote:
-                struct_note += "；已 upsert 知识条目 %d 条" % len(_wrote)
+        pop_path = Path(D_EVOLUTION) / "population.json"
+        scan_state_path = Path(D_KNOWLEDGE) / "_combo_scan_state.json"
+        pop_stat = None
+        pop_key = None
+        cache_hit = False
+        if pop_path.exists():
+            pop_stat = pop_path.stat()
+            pop_key = str(pop_path.resolve())
+            cached_scan = read_json(scan_state_path, {})
+            if (isinstance(cached_scan, dict)
+                    and cached_scan.get("pop_path") == pop_key
+                    and cached_scan.get("mtime_ns") == int(pop_stat.st_mtime_ns)
+                    and cached_scan.get("size") == int(pop_stat.st_size)):
+                cache_hit = True
+
+        if cache_hit:
+            struct_note = "结构合规扫描命中缓存(population未变)"
+        else:
+            _findings = combo_structure.scan_population()
+            if _findings:
+                _wrote = combo_structure.upsert_knowledge(_findings, state.get("cycle", 0))
+                struct_note = combo_structure.digest(_findings)
+                if _wrote:
+                    struct_note += "；已 upsert 知识条目 %d 条" % len(_wrote)
+            if pop_stat is not None and pop_key is not None:
+                scan_state_path.parent.mkdir(parents=True, exist_ok=True)
+                write_json_atomic(scan_state_path, {
+                    "pop_path": pop_key,
+                    "mtime_ns": int(pop_stat.st_mtime_ns),
+                    "size": int(pop_stat.st_size),
+                })
     except Exception as _e:  # noqa: BLE001 —— 扫描失败不得影响知识库渲染
         struct_note = "结构合规扫描失败（已忽略）：%s" % type(_e).__name__
 

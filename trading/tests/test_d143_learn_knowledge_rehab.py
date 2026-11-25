@@ -513,6 +513,35 @@ class TestKnowledgeIncrementalAndDistillation(unittest.TestCase, _SandboxMixin):
             ]
             self.assertEqual(lits, [], f"{fn_name} must have zero hardcoded float literals")
 
+    def test_combo_structure_scan_population_fingerprint_cache(self):
+        import combo_structure
+
+        pop_file = self.evo / "population.json"
+        pop_file.write_text(json.dumps({"population": [{"id": "s1"}]}), encoding="utf-8")
+
+        with mock.patch.object(combo_structure, "scan_population", return_value=[]) as m_scan:
+            res1 = knowledge.run({"cycle": 400}, "")
+            self.assertEqual(m_scan.call_count, 1)
+            scan_state_file = self.know / "_combo_scan_state.json"
+            self.assertTrue(scan_state_file.exists())
+            saved_state = json.loads(scan_state_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_state["pop_path"], str(pop_file.resolve()))
+            self.assertEqual(saved_state["size"], pop_file.stat().st_size)
+
+            # Second run with unchanged population.json -> skipped scan
+            res2 = knowledge.run({"cycle": 401}, "")
+            self.assertEqual(m_scan.call_count, 1)
+            self.assertIn("结构合规扫描命中缓存", res2["digest"])
+
+            # Modify population.json -> size/mtime changes -> scan re-runs
+            pop_file.write_text(
+                json.dumps({"population": [{"id": "s1"}, {"id": "s2"}]}),
+                encoding="utf-8",
+            )
+            res3 = knowledge.run({"cycle": 402}, "")
+            self.assertEqual(m_scan.call_count, 2)
+            self.assertNotIn("结构合规扫描命中缓存", res3["digest"])
+
 
 if __name__ == "__main__":
     unittest.main()
