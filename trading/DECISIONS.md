@@ -5486,3 +5486,24 @@ RedVerifier 对 `funding_crowding` / `session_open_drift` 报「源码不可定�
 ① relax_ladder 仍处 Level 6 终态，靠 `was_terminal` 防重复通知；② Q010 压力费差依旧。
 ### 5. 回滚
 `git revert a1a6c0e 794213c`。
+
+---
+
+## 110. D-149a / D-149b（2026-11-26）— self_improve 写新因子通道 + 簇级证据合并晋升路径
+
+**授权来源**：待补证。**提交**：D-149a 本地 `727f473`（VPS 已部署）；D-149b 本地 `9c0a4ec` + `21cb18c`，VPS `f061fe6`。禁区授权 `guard.grant` 于 2026-11-26 07:17：`backtest_lib.py`（MD5 `d905c9af937908ad7b32459d086e67ce`，已更新 D-006 锚）、`nodes/evolve_gate.py`（MD5 `c9e54c3200a1b291e398c0e07c9c5cd2`）。
+**改动范围**：`nodes/self_improve.py`、新模块 `pooled_evidence.py`、`nodes/evolve_gate.py`（`_final_gate`）、`backtest_lib.py`（`run_backtest(return_oos_series=False)`）；新测试 `test_d149_self_improve_api_codegen.py`。
+
+### 1. 裁定
+① **D-149a 根因**：VPS 未装 opencode CLI，近 7 天 `OC_CLI_FAIL` 共 66 次；`self_improve` 工具环只能对已有文件精确替换，`signals_custom` 不在白名单，「按假设写新因子」从未成功。
+② **D-149a 修法**：新增 `probe_cli()`（进程内只探测一次并缓存，探测不到则关闭 `llm.OC_ENABLED` 并 `log.warning`）；新增 `write_signal` 工具——路径仅限 `signals_custom/<snake>.py`；过 `guard.is_forbidden`；只新建不覆盖；每次 ≤2 文件、单文件 ≤20k；过 `signal_sandbox.compile_signal`；签名须 8 参带 `aux=None` 并通过输出契约检查；回滚时删除新建文件。
+③ **D-149b 簇级证据合并**（`pooled_evidence.py`，接 `evolve_gate._final_gate`，作为 DSR/置换之外的额外晋升路径）：触发条件为单标的 DSR 未过、同一 `structure_key` 台账中 ≥2 个标的且含本标的；簇成员取该结构实际回测过的全部标的，不得事后挑选；缺成员以 search 模式重跑，锁定段物理截掉；每轮最多评估 2 个簇。每个成员须过六项底线（OOS E、F1、F2、F3、9 bps 压力、锁定隔离），任一不过 fail-closed。簇内等权合并为日收益，按 D-147 的 N、V 计算 DSR，p 阈值不变；置换检验对所有成员用同一分块循环置换，阈值 0.02。簇级通过后仍须过单标的锁定集；WF、CPCV、最近段、灾难亏损等其余门禁保持单标的口径。日志前缀 `[POOLED-D149]`。
+④ `backtest_lib.run_backtest` 新增 `return_oos_series=False`，默认行为逐位不变。
+### 2. 验收
+D-149a：`test_d149_self_improve_api_codegen.py` 5 条。D-149b：负对照 ρ=0/0.5/0.8 假阳性均 0%，端到端 ρ=0.3 为 0/20；正对照 ρ=0 时 SR1.5 过门 62%、SR2 过门 100%，ρ=0.3 时 SR2 不过（有效独立数约 3，功效极限），单标的路径全部为 0；全量 1748 tests OK。VPS 实测 15m 相关性：多数标的对 ρ 在 0.1–0.4，CL 与其他标的负相关，XAU/XAG、BTC/ETH/SOL、SOXL/MU/SKHYNIX 组内 0.7–0.9。线上：07:18 三服务 active，无 Traceback；06:32 起每轮生成 2 条定向假设 spec，假设台账由全部 proposed 变为 proposed 10 / testing 6。
+### 3. 明确不做
+不改 p 阈值与置换阈值；不放宽任一单标的底线与锁定集隔离；WF/CPCV/最近段/灾难亏损不改为簇级口径。
+### 4. 已知未闭合
+① 线上 `LLM_PROVIDER=opencode_go` 时，其他节点的 `llm.chat` 在 `self_improve` 运行前仍会尝试 CLI；② 沙箱可用内建函数很少；③ 等权合并在高相关簇里功效接近 0，逆协方差加权或去 β 需另做负对照；④ canary 与 positive_control 走新路径未逐条断言；⑤ 重跑成员消耗算力。
+### 5. 回滚
+tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261126/`。

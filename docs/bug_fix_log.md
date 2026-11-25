@@ -7194,3 +7194,24 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **提交**：`794213c`、`a1a6c0e`。
 - **回滚点**：`git revert a1a6c0e 794213c`。
 - **风险/未闭合**：relax_ladder 仍处 Level 6 终态，靠 `was_terminal` 防重复通知；Q010 压力费差依旧。
+
+---
+
+## [2026-11-26] D-149a self_improve 写新因子通道从未成功（opencode CLI 缺失）
+
+- **现象/根因**：VPS 未装 opencode CLI，近 7 天 `OC_CLI_FAIL` 共 66 次；`self_improve` 工具环只能对已有文件精确替换，`signals_custom` 不在白名单，「按假设写新因子」从未成功。
+- **修法**：[`self_improve.py`](../trading/agent/nodes/self_improve.py) 新增 `probe_cli()`（进程内只探测一次并缓存，探测不到关闭 `llm.OC_ENABLED` 并 warning）；新增 `write_signal` 工具：路径仅 `signals_custom/<snake>.py`、过 `guard.is_forbidden`、只新建不覆盖、每次 ≤2 文件且单文件 ≤20k、过 `signal_sandbox.compile_signal`、签名 8 参带 `aux=None` 并过输出契约检查、回滚删除新建文件。
+- **验收**：`test_d149_self_improve_api_codegen.py` 5 条。
+- **提交**：本地 `727f473`（VPS 已部署）。
+- **风险/未闭合**：线上 `LLM_PROVIDER=opencode_go` 时其他节点 `llm.chat` 在 `self_improve` 运行前仍会尝试 CLI；沙箱可用内建函数很少。
+
+---
+
+## [2026-11-26] D-149b 簇级证据合并晋升路径（pooled_evidence）
+
+- **现象**：单标的 DSR/置换功效不足，近失候选无法晋升。
+- **修法**：新模块 [`pooled_evidence.py`](../trading/agent/pooled_evidence.py) 接 `nodes/evolve_gate._final_gate`，作为 DSR/置换之外的额外晋升路径。触发：单标的 DSR 未过且同 `structure_key` 台账 ≥2 标的并含本标的；成员取该结构实际回测过的全部标的（不许事后挑选），缺成员 search 模式重跑、锁定段物理截掉；每轮 ≤2 簇。每成员过六项底线（OOS E、F1、F2、F3、9 bps 压力、锁定隔离），任一不过 fail-closed；等权合并日收益按 D-147 N/V 算 DSR（p 阈值不变）；统一分块循环置换，阈值 0.02；簇级通过后仍须过单标的锁定集，WF/CPCV/最近段/灾难亏损保持单标的口径；日志 `[POOLED-D149]`。`backtest_lib.run_backtest` 新增 `return_oos_series=False`（默认逐位不变）。禁区授权 2026-11-26 07:17：`backtest_lib.py`（MD5 `d905c9af937908ad7b32459d086e67ce`，已更新 D-006 锚）、`nodes/evolve_gate.py`（MD5 `c9e54c3200a1b291e398c0e07c9c5cd2`）。
+- **验收**：负对照 ρ=0/0.5/0.8 假阳性均 0%，端到端 ρ=0.3 为 0/20；正对照 ρ=0 SR1.5 过门 62%、SR2 100%，ρ=0.3 SR2 不过（有效独立数≈3，功效极限）；单标的路径全部 0；全量 1748 tests OK。VPS 15m 相关性：多数标的对 ρ 0.1–0.4，CL 与其他负相关，XAU/XAG、BTC/ETH/SOL、SOXL/MU/SKHYNIX 组内 0.7–0.9。线上 07:18 三服务 active，无 Traceback；06:32 起每轮 2 条定向假设 spec，台账 proposed 10 / testing 6。
+- **提交**：本地 `9c0a4ec`+`21cb18c`；VPS `f061fe6`。
+- **回滚点**：tag `pre-d149b`、`pre-d149-pooled`；VPS `/home/ubuntu/backup_d149_20261126/`。
+- **风险/未闭合**：高相关簇等权合并功效近 0，逆协方差加权或去 β 需另做负对照；canary/positive_control 走新路径未逐条断言；重跑成员耗算力。
