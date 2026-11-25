@@ -375,6 +375,7 @@ def remove_tripwire():
 
 
 _tripwire_depth = 0
+ORIGINALS = {}
 
 
 def install():
@@ -383,6 +384,9 @@ def install():
     if _installed:
         return True, ("_send_via_bridge", "_send_direct")
     import notify
+    # D-148b：保存真实出口，供"必须测 notify 本体硬闸"的用例临时还原（用例内仍有计数器兜底）
+    ORIGINALS["_send_via_bridge"] = notify._send_via_bridge
+    ORIGINALS["_send_direct"] = notify._send_direct
     p1 = mock.patch.object(notify, "_send_via_bridge", _recorder("bridge"))
     p2 = mock.patch.object(notify, "_send_direct", _recorder("direct"))
     p1.start()

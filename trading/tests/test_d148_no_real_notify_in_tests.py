@@ -57,12 +57,21 @@ class TestD148NoRealNotify(unittest.TestCase):
                               lambda: {"count": 0, "tags": {}, "carryover": {}}),
             mock.patch.object(notify, "_save_board_counters", lambda c: None),
         ]
+        # D-148b 根因：全量下 _gate15_guard 已把两个真实出口换成记录器 ⇒ 本文件测到的是
+        # 记录器（REAL_NET_BLOCKED 不涨、反控不走 urlopen），且污染 NETWORK_CALLS 让 test_zz 红。
+        # 修：同进程装过 guard 时，用例期间临时还原真实出口（urlopen/socket 已被计数器替换，不会触网）。
+        # 本文件故意清掉 DSH_TEST_MODE ⇒ _deliver 会走 _deliver_external 并把
+        # external_calls +1（随后被硬闸拦下）；这是本用例的刻意场景，用例结束还原记账，
+        # 防止污染 test_zz 的套件级“外发计数=0”判据。
+        self._ps.append(mock.patch.dict(notify.DELIVERY_STATS))
+        g = sys.modules.get("_gate15_guard")
+        for n in ("_send_via_bridge", "_send_direct"):
+            real = (getattr(g, "ORIGINALS", {}) or {}).get(n) if g else None
+            if real is not None:
+                self._ps.append(mock.patch.object(notify, n, real))
         for p in self._ps:
             p.start()
         notify.reset_sink()
-        # 若 gate15 已在同进程装过记录器，恢复真实函数，确保测的是 notify 本体
-        self._real = [mock.patch.object(notify, n, notify.__dict__.get("_orig_" + n) or
-                                        getattr(notify, n)) for n in ()]
         self.blocked0 = len(notify.REAL_NET_BLOCKED)
 
     def tearDown(self):
