@@ -148,12 +148,37 @@ def _get_state_dir() -> Path:
 # 底层网络通信：线上桥与直连降级
 # -------------------------------------------------------------
 
+# D-148（2026-11-26 事故）：测试期外发的**最底层硬闸**。
+# 旧防线只有 `_deliver()` 里的 `test_mode_active()`，它**只认显式 env**
+# （DSH_TEST_MODE/NOTIFY_SINK）；而 pytest/unittest 运行标记 `_test_runner_marker()`
+# 只被启动自检用，**从未参与外发判定**。单独跑 tests/test_relax_ladder.py 时
+# 不加载 _gate15_guard ⇒ agent.env 凭据被 load_env() 注入 ⇒ board(high=True)
+# → send → _deliver → _deliver_external → _send_direct → urlopen 真发 Telegram。
+# 现在：真实网络函数本体在触网前自查测试上下文，命中即拒（fail-closed），
+# high=True / 自检 / 任何绕过 _deliver 的调用都过不去。
+REAL_NET_BLOCKED: List[Tuple[str, str]] = []
+
+
+def _real_net_forbidden(channel: str, text: str) -> bool:
+    """→ True = 测试上下文，禁止触网（已记账）。仅被两个真实网络函数调用。"""
+    marker = _test_runner_marker()
+    if marker is None and not test_mode_active():
+        return False
+    REAL_NET_BLOCKED.append((channel, (text or "")[:80]))
+    DELIVERY_STATS["suppressed"] += 1
+    log.warning("[notify-hard-block] 测试上下文(%s)禁止真实外发 channel=%s",
+                marker or "test_mode env", channel)
+    return True
+
+
 def _send_via_bridge(text: str, silent: bool = False) -> bool:
     """走线上桥（本地告警经 SSH 隧道 → 服务器 notify-bridge → 服务器发 Telegram）。
 
     用户要求"告警走线上"：本地直连 Telegram 被墙/不稳定，由服务器香港出口代发。
     仅当 NOTIFY_VIA_BRIDGE=1（本地侧）启用；服务器自身不启用（防自递归）。
     """
+    if _real_net_forbidden("bridge", text):
+        return False
     body_text = _truncate_text(text)
     body = json.dumps({"text": body_text, "silent": bool(silent)}).encode("utf-8")
     try:
@@ -175,6 +200,8 @@ def _send_via_bridge(text: str, silent: bool = False) -> bool:
 
 def _send_direct(text: str, silent: bool = False) -> bool:
     """直连 Telegram（服务器 notify-bridge 本体也走这条）。"""
+    if _real_net_forbidden("direct", text):
+        return False
     token = os.environ.get("TG_BOT_TOKEN", "")
     chat_id = os.environ.get("TG_CHAT_ID", "")
     if not token or not chat_id:
