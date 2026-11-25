@@ -850,7 +850,7 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
 
     prompt = (
         "你是加密与跨资产永续合约量化研究检索专家（专注 Binance USDT-M 混合永续池：Crypto + TradFi 股票/ETF/大宗商品，15m/1h/4h）。\n"
-        "请聚焦**非传统纯 OHLCV 指标之外**的真实永续合约 Alpha 来源，给出 3~4 条结构化可检验研究简报：\n"
+        "请聚焦**非传统纯 OHLCV 指标之外**的真实永续合约 Alpha 来源，给出 2~3 条紧凑、结构化、可直接验证的研究简报：\n"
         "1. 资金费率套利/拥挤度反转与费率动量（funding carry / crowding regimes / funding_momentum）\n"
         "2. TradFi 美股/欧亚开盘跳空与日内时段漂移（session open-gap & intraday drift / session_open_drift）\n"
         "3. 跨资产 BTC 领涨滞后传导（cross-asset BTC lead-lag / btc_lead_lag）\n"
@@ -859,13 +859,14 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
         + mkt_block
         + wh_block
         + avoid_block
-        + "\n\n严格输出 JSON 对象：\n"
+        + "\n\n严格直接输出完整闭合 JSON 对象（禁止截断、每条 hypothesis <=120字）：\n"
         '{"briefs":[{"topic":"研究主题","hypothesis":"核心可检验假设与微观机制",'
         '"data_needed":["funding","utc_hour","btc_ret"],"target_tfs":["15m","1h","4h"],'
         '"exit_hint":"建议出场几何/持仓周期提示"}]}'
     )
     try:
-        raw = llm.chat_search([{"role": "user", "content": prompt}], max_tokens=1200, temperature=0.2)
+        # D-066 / AGENTS §3.4：search_model (deepseek-v4.1-flash) 含内联推理，需 >=3000 预算防截断
+        raw = llm.chat_search([{"role": "user", "content": prompt}], max_tokens=3000, temperature=0.2)
         parsed = raw if isinstance(raw, dict) else llm.extract_json(raw)
         items = parsed.get("briefs") if isinstance(parsed, dict) else parsed
         if isinstance(parsed, dict) and not items:
