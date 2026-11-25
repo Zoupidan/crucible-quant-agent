@@ -87,6 +87,8 @@ _ST_PENDING = "pending"
 _ST_APPROVED = "approved"
 _ST_REJECTED = "rejected"
 _ST_EXPIRED = "expired"
+#: D-150：批准被撤回。旧的 approved_at/approved_by 保留以便留痕。
+_ST_REVOKED = "revoked"
 
 #: 审批态 → 队列顶层 status。刻意不与执行队列共用（见模块头注释）。
 _TOP_STATUS = {
@@ -94,6 +96,7 @@ _TOP_STATUS = {
     _ST_APPROVED: "board_approved",
     _ST_REJECTED: "board_rejected",
     _ST_EXPIRED: "board_expired",
+    _ST_REVOKED: "board_revoked",
 }
 _STATUS_OF_TOP = dict((v, k) for k, v in _TOP_STATUS.items())
 
@@ -253,7 +256,7 @@ def _all() -> Tuple[List[Dict[str, Any]], Optional[str]]:
 # -------------------------------------------------------------
 _EXTRA_KEYS = ("approved_at", "approved_by", "rejected_at", "rejected_by",
                "reject_note", "expired_at", "notified", "notify_note",
-               "legacy", "legacy_source")
+               "legacy", "legacy_source", "revoked_at", "revoked_by", "note")
 
 
 def _view(rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -540,13 +543,44 @@ def reject(req_id: str, by: str = "board", note: str = "") -> bool:
         return True
 
 
+def revoke(req_id_or_item: str, by: str = "operator", note: str = "") -> bool:
+    """D-150：撤回批准。参数可为申请号，或条目名（撤回该条目**所有** approved 记录）。
+
+    approved → revoked，写入 revoked_at / revoked_by / note；approved_at 等旧字段保留留痕。
+    找不到 approved 记录 / 存储读不到 ⇒ False（不写盘）。原子写入沿用 save_orders。
+    """
+    with _store() as cc:
+        records, err = _all()
+        if err:
+            log.warning("revoke 跳过：存储读不到（%s）", err)
+            return False
+        rec = _find(records, req_id_or_item)
+        targets = [rec] if rec is not None else [
+            r for r in records if _mine(r)
+            and dict(r.get("params") or {}).get("item") == req_id_or_item]
+        n = 0
+        for r in targets:
+            p = r.setdefault("params", {})
+            if p.get("status") != _ST_APPROVED:
+                continue
+            p.update({"status": _ST_REVOKED, "revoked_at": _now_str(),
+                      "revoked_by": by, "note": note})
+            r["status"] = _TOP_STATUS[_ST_REVOKED]
+            n += 1
+        if not n:
+            return False
+        cc.save_orders(records)
+        log.info("revoke %r：撤回 %d 条批准（by=%s）", req_id_or_item, n, by)
+        return True
+
+
 # -------------------------------------------------------------
 # 查（fail-closed）
 # -------------------------------------------------------------
 def is_approved(item: str) -> bool:
     """该条目是否有**仍有效**的批准。
 
-    批准的有效性：approved 且未被 revoke（本项目暂无 revoke 接口，等同永久）。
+    批准的有效性：status 必须是 approved；被 `revoke()` 撤回后为 revoked ⇒ 不再有效（D-150）。
     **读不到存储 ⇒ 返回 False**（fail-closed：没证据就是没批准）。
     """
     records, err = _all()
@@ -609,10 +643,13 @@ def digest() -> Dict[str, Any]:
                 "pending_items": [],
                 "note": "读不到申请存储（不等于没有申请）：%s" % err}
     pend = [v for v in views if v.get("status") == _ST_PENDING]
+    revoked = [v for v in views if v.get("status") == _ST_REVOKED]
     return {
         "available": True,
         "n_total": len(views),
         "n_pending": len(pend),
+        "n_revoked": len(revoked),
+        "revoked_items": [v.get("item") for v in revoked],
         "pending_items": [v.get("item") for v in pend],
         "note": ("有 %d 条待批" % len(pend)) if pend else "无待批申请",
         "store": "ceo_controls/ceo_orders.json#board_request",
