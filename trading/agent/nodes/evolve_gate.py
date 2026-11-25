@@ -516,6 +516,100 @@ def _floor_line(state, key, chk):
                "PASS" if (chk or {}).get("all_pass") else "REJECT"))
 
 
+#: D-149 簇级证据：每轮最多评估的簇数（成员按需重跑回测，算力上限）。
+POOLED_MAX_CLUSTERS_PER_CYCLE = 2
+
+
+def _pooled_tested_symbols(sk):
+    """台账中该 structure_key 实际回测过的**全部**标的（成员固定，防事后挑选）。"""
+    import dsr_effective
+    syms = set()
+    for row in dsr_effective._read_window_rows():
+        try:
+            if row.get("symbol") and dsr_effective.structure_key(row) == sk:
+                syms.add(str(row["symbol"]))
+        except Exception:  # noqa: BLE001
+            continue
+    return sorted(syms)
+
+
+def _pooled_eligible(state, r):
+    """D-149 额外晋升路径的准入：非 rotation、台账成员 >=2、本轮簇预算未满。
+    返回 (structure_key, symbols) 或 None（None ⇒ 走原单标的否决，行为不变）。"""
+    try:
+        if r.get("template") == "rotation" or not r.get("symbol"):
+            return None
+        import dsr_effective
+        import trials_ledger
+        sk = dsr_effective.structure_key({"template": r.get("template"), "tf": r.get("tf", "15m"),
+                                          "key": trials_ledger.key_of(r)})
+        syms = _pooled_tested_symbols(sk)
+        if len(syms) < 2 or str(r.get("symbol")) not in syms:
+            return None
+        b = state.setdefault("pooled_d149_budget", {})
+        if b.get("cycle") != state.get("cycle"):
+            b.clear()
+            b.update({"cycle": state.get("cycle"), "n": 0})
+        if int(b.get("n") or 0) >= POOLED_MAX_CLUSTERS_PER_CYCLE:
+            log.info("[POOLED-D149] cyc=%s sk=%s 结论=skip 原因=本轮簇预算已满(%d)",
+                     state.get("cycle"), sk, POOLED_MAX_CLUSTERS_PER_CYCLE)
+            return None
+        return sk, syms
+    except Exception as e:  # noqa: BLE001 —— 准入异常 ⇒ 不开新路径（原路径否决）
+        log.warning("[POOLED-D149] 准入异常 %s: %s action=fall_back_single", type(e).__name__, e)
+        return None
+
+
+def _pooled_member_floors(m, rows, spec):
+    """单标的六项底线 → 六个布尔（与 _final_gate 对应门禁同口径；缺失/异常一律 False）。"""
+    out = {k: False for k in ("oos_expectancy", "payoff", "tpy", "hold_days",
+                              "stress_cost_9bps", "locked_isolation")}
+    try:
+        _min_e = float(_relax.effective("min_expectancy_r"))
+        wr = float(m.get("oos_win_rate", 0.0) or 0.0)
+        pf = float(m.get("oos_payoff_ratio", m.get("payoff_ratio", 0.0)) or 0.0)
+        out["oos_expectancy"] = int(m.get("oos_trades", 0) or 0) >= 5 and (wr * pf - (1.0 - wr)) >= _min_e
+        chk = objective_floor.check(_floor_view(m))
+        st = lambda k: str((chk.get(k) or {}).get("status")) == objective_floor.PASS  # noqa: E731
+        out["payoff"], out["tpy"], out["hold_days"] = st("F1"), st("F2"), st("F3")
+        import backtest_lib
+        cs = backtest_lib.cost_sensitivity(rows, spec, **_relax.stress_fee_kwargs())
+        out["stress_cost_9bps"] = not cs["flips_negative"] and float(cs["oos_stress"]) > 0
+        ser = m.get("oos_series") or {}
+        out["locked_isolation"] = ser.get("window") == "oos" and bool(ser.get("ts"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("[POOLED-D149] 成员底线不可度量 %s: %s action=fail_closed", type(e).__name__, e)
+    return out
+
+
+def _pooled_evaluate(state, r, sk, syms, n_trials, var_trials):
+    """按需重跑全部成员（search 模式：锁定段物理截断），交 pooled_evidence 判定。"""
+    import backtest_lib
+    import pooled_evidence
+    b = state.setdefault("pooled_d149_budget", {})
+    b["n"] = int(b.get("n") or 0) + 1
+    members, floors, bpd = {}, {}, 1
+    try:
+        for sym in syms:
+            spec_m = {"template": r["template"], "symbol": sym, "tf": r.get("tf", "15m"),
+                      "params": r["params"]}
+            rows, _ = _load_rows(sym, spec_m["tf"])
+            m = backtest_lib.run_backtest(rows, spec_m, mode="search", return_oos_series=True)
+            ser = m.get("oos_series") or {}
+            members[sym] = ser
+            floors[sym] = _pooled_member_floors(m, rows, spec_m)
+            bpd = max(1, int(round(float(ser.get("ppy") or 365.25) / 365.25)))
+        res = pooled_evidence.evaluate_cluster(
+            sk, members, syms, floors, n_trials, var_trials,
+            p_perm_threshold=_p_threshold(state.get("tested_count", 0)), bars_per_day=bpd)
+    except Exception as e:  # noqa: BLE001 —— 证据不可得 ⇒ 拒绝
+        res = {"verdict": "reject", "reason": "簇级评估异常:%s" % type(e).__name__}
+    log.info("[POOLED-D149] cyc=%s sk=%s members=%d pooled_sr=%s dsr_p=%s perm_p=%s 结论=%s 原因=%s",
+             state.get("cycle"), sk, len(syms), res.get("pooled_sharpe"), res.get("dsr_pvalue"),
+             res.get("perm_p"), res.get("verdict"), res.get("reason"))
+    return res
+
+
 def _final_gate(state, r):
     """终审（统计防过拟合核心）：OOS 保持 + 置换显著 + 锁定集。
 
@@ -1017,11 +1111,19 @@ def _final_gate(state, r):
 
     # 门禁判定：N 下限与 var 下限已由 derive_dsr_inputs 的 fail-loud 护栏保证，
     # 故此处不再保留 `tested_n >= 10` 的短路（旧实现的空操作逃逸口）。
+    # D-149：DSR 单标的未过时，若该结构在台账里有 >=2 个实测标的且本轮簇预算未满，
+    # 则**暂缓否决**，其余门禁照常单标的执法，最后在锁定集前做簇级 DSR/置换判定。
+    # 不满足条件 ⇒ 与原路径逐字相同地立即否决。
+    _pooled_defer = None
     if not _relax.dsr_pass(obs_sharpe, dsr_result):
-        return _reject(f"DSR未过(level={_relax.load_state().get('level')}, p={dsr_result['dsr_pvalue']:.3f}, "
-                       f"期望最大Sharpe={dsr_result['expected_max_sr']:.2f}, "
-                       f"累计试验N={tested_n}(台账{_dsr_diag.get('n_from_ledger')}), "
-                       f"var_trials={var_trials:.4f} src={_dsr_diag.get('var_source')})")
+        _why_dsr = (f"DSR未过(level={_relax.load_state().get('level')}, p={dsr_result['dsr_pvalue']:.3f}, "
+                    f"期望最大Sharpe={dsr_result['expected_max_sr']:.2f}, "
+                    f"累计试验N={tested_n}(台账{_dsr_diag.get('n_from_ledger')}), "
+                    f"var_trials={var_trials:.4f} src={_dsr_diag.get('var_source')})")
+        _pel = _pooled_eligible(state, r)
+        if _pel is None:
+            return _reject(_why_dsr)
+        _pooled_defer = {"sk": _pel[0], "syms": _pel[1], "why": [_why_dsr]}
 
     # 样本外 Sharpe 保持率（终审交付门禁：严格全量校验，探索期 is_shielded 绝不可作为生产出线豁免通道）
     # 【Novelty Shield — 显式界定作用范围（2026-09-06 法证审计修复）】
@@ -1066,7 +1168,9 @@ def _final_gate(state, r):
             return _reject(f"检验异常:{type(e).__name__}")
     p_th = _p_threshold(state.get("tested_count", 0))
     if p > p_th:
-        return _reject(f"置换p={p:.3f}>{p_th}")
+        if _pooled_defer is None:
+            return _reject(f"置换p={p:.3f}>{p_th}")
+        _pooled_defer["why"].append(f"置换p={p:.3f}>{p_th}")
     if pos_ratio < VALIDATE_RULE["wf_pass_ratio"]:
         return _reject(f"时间外推一致率{pos_ratio:.0%}<{VALIDATE_RULE['wf_pass_ratio']}")
     # O-004 安全轨（唯一绝对底线，不算筛选门槛）：高频策略必须过成本敏感性检查
@@ -1123,6 +1227,18 @@ def _final_gate(state, r):
         if int(r.get("max_consec_stops") or 0) >= consec_breaker:
             return _reject(f"连续止损{r['max_consec_stops']}次达熔断线"
                            f"(≥{consec_breaker})")
+    # D-149：单标的 DSR（及置换）未过但已暂缓的候选，此处以簇级证据替换这两项判定；
+    # 其余门禁已全部单标的执法完毕。簇级未过 ⇒ 以原单标的理由 + 簇级理由拒绝。
+    if _pooled_defer is not None:
+        _pres = _pooled_evaluate(state, r, _pooled_defer["sk"], _pooled_defer["syms"],
+                                 tested_n, var_trials)
+        r["pooled_d149"] = {k: _pres.get(k) for k in (
+            "verdict", "reason", "structure_key", "n_members", "pooled_sharpe",
+            "dsr_pvalue", "perm_p", "expected_max_sr")}
+        if _pres.get("verdict") != "pass":
+            return _reject("; ".join(_pooled_defer["why"]) +
+                           " | 簇级D-149未过: %s" % _pres.get("reason"))
+        p = min(p, float(_pres.get("perm_p") if _pres.get("perm_p") is not None else 1.0))
     # 锁定集实测（只测一次）：精确 key 与近邻区域的拦截已在终审入口前置完成
     import backtest_lib
     if r["template"] == "rotation":

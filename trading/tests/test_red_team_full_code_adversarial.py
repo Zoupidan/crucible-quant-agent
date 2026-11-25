@@ -1092,6 +1092,7 @@ class TestD006PureStdlib(unittest.TestCase):
              # 新增第一方功能中台模块 (纯标准库实现)
              "council", "council_distill", "daily_report", "worker_pipeline",
              "dsr_effective",  # D-147：trials_ledger 的纯标准库子模块（有效 N / 分层 V）
+            "pooled_evidence",  # D-149：簇级证据合并（纯标准库）
              # nodes 包内互引（nodes/__init__.py）—— 全部为本仓库第一方模块
              "learn", "knowledge", "strategy", "backtest", "analyze",
              "challenge", "optimize", "control", "evolve", "self_improve",

@@ -2316,6 +2316,7 @@ def run_backtest(
     fee_bps=None,
     slip_bps=None,
     compute_state_edge=False,
+    return_oos_series=False,
     **kwargs,
 ):
     """金融级向量化回测统一主入口。
@@ -2667,6 +2668,20 @@ def run_backtest(
         "state_edge": state_edge,
         "exit_ledger": exit_led,
     }
+    if return_oos_series:
+        # D-149：可选输出（默认关闭 ⇒ 既有输出逐位不变）。OOS 窗口逐 bar：
+        # pos=实际持仓方向，ret=标的 open→open 收益，cost=pos*ret-策略净收益（含杠杆/费/资金费），
+        # 使 pos*ret-cost 恰等于策略净 bar 收益；置换只打乱 ret、pos/cost 原位不动。
+        _ser_ts, _ser_pos, _ser_ret, _ser_cost = [], [], [], []
+        for _k in range(max(split, 0), min(len(rets), len(pos_trace), len(bh_rets))):
+            _p = float(pos_trace[_k])
+            _u = float(bh_rets[_k])
+            _ser_ts.append(rows[_k + 1].get("ts") if _k + 1 < len(rows) else _k)
+            _ser_pos.append(_p)
+            _ser_ret.append(_u)
+            _ser_cost.append(_p * _u - float(rets[_k]))
+        out["oos_series"] = {"ts": _ser_ts, "pos": _ser_pos, "ret": _ser_ret,
+                             "cost": _ser_cost, "window": "oos", "ppy": ppy}
     return out
 
 

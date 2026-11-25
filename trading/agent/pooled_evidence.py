@@ -79,20 +79,29 @@ def pooled_series(aligned, order=None):
     return [x / k for x in out]
 
 
-def pooled_permutation_pvalue(aligned, observed, k=200, block=20, seed=7):
+def to_daily(xs, bars_per_day=1):
+    """bar 级净收益按固定步长求和成日收益（与 backtest_lib._win_metrics 的日频年化口径一致）。"""
+    b = max(1, int(bars_per_day))
+    if b == 1:
+        return list(xs)
+    return [sum(xs[i:i + b]) for i in range(0, len(xs) - b + 1, b)]
+
+
+def pooled_permutation_pvalue(aligned, observed, k=200, block=20, seed=7, bars_per_day=1):
     """同一置换作用于全部成员的收益序列（持仓/信号原位不动），p = P(Sharpe_perm >= 观测)。"""
     n = len(next(iter(aligned.values()))[0])
     rnd = random.Random(seed)
     hit = 0
     for _ in range(k):
         order = block_perm_indices(n, block, rnd)
-        if sharpe(pooled_series(aligned, order)) >= observed:
+        if sharpe(to_daily(pooled_series(aligned, order), bars_per_day)) >= observed:
             hit += 1
     return hit / k
 
 
 def evaluate_cluster(structure_key, members, tested_symbols, member_floors, n_trials, var_trials,
-                     p_perm_threshold, dsr_p_threshold=0.05, perm_k=200, perm_block=20, seed=7):
+                     p_perm_threshold, dsr_p_threshold=0.05, perm_k=200, perm_block=20, seed=7,
+                     bars_per_day=1):
     """簇级终审。返回 dict(verdict="pass"/"reject", reason=..., 证据字段...)。全部失败路径 fail-closed。"""
     import backtest_lib
 
@@ -118,7 +127,7 @@ def evaluate_cluster(structure_key, members, tested_symbols, member_floors, n_tr
     min_len = min(len(m["ts"]) for m in members.values())
     if not ts or len(ts) < MIN_OVERLAP_FRAC * min_len:
         return rej("时间对齐交集过短(%d/%d)" % (len(ts), min_len))
-    pooled = pooled_series(al)
+    pooled = to_daily(pooled_series(al), bars_per_day)
     sr = sharpe(pooled)
     dsr = backtest_lib.deflated_sharpe_ratio(observed_sharpe=sr, n_trials=int(n_trials),
                                              returns=pooled, var_trials=float(var_trials))
@@ -126,7 +135,8 @@ def evaluate_cluster(structure_key, members, tested_symbols, member_floors, n_tr
           "dsr_pvalue": dsr["dsr_pvalue"], "expected_max_sr": dsr["expected_max_sr"]}
     if not dsr["dsr_pvalue"] <= dsr_p_threshold:
         return rej("簇级DSR未过(p=%.3f SR=%.2f SR0=%.2f)" % (dsr["dsr_pvalue"], sr, dsr["expected_max_sr"]), **ev)
-    p = pooled_permutation_pvalue(al, sr, k=perm_k, block=perm_block, seed=seed)
+    p = pooled_permutation_pvalue(al, sr, k=perm_k, block=perm_block, seed=seed,
+                                  bars_per_day=bars_per_day)
     ev["perm_p"] = round(p, 4)
     if p > p_perm_threshold:
         return rej("簇级置换p=%.3f>%s" % (p, p_perm_threshold), **ev)

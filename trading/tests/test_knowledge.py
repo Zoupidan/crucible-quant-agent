@@ -489,7 +489,7 @@ class TestKnowledgeNode(unittest.TestCase):
             #   自检 `tools/_d111_negtest.py`（4/4 处退回都转红）。
             # D-143（2026-11-26）：opt-in 现代波段出场 breakeven_r（严格跨柱因果）/ignore_signal_exit/max_hold_bars；
             #   缺省=0 时逐笔等价；锁定集 :35 与 4 元组返回未动；old 4915fa02aafeea9fdbdc0eef1f9bfaac。
-            "trading/agent/backtest_lib.py": "3fca823ad9508b0a7b2f61974b075cd8",
+            "trading/agent/backtest_lib.py": "d905c9af937908ad7b32459d086e67ce",
             # D-116（2026-10-01）：evolve_pop.py 补入——与 D-084/D-111 同一条理由：
             #   本轮合法改了它（三处静默降级显式化），而它此前既无 tag 锚也不在
             #   D-006 锚清单内（AGENTS.md §9 #18「9/20 禁区文件无锚」）。
