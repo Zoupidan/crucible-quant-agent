@@ -2778,6 +2778,88 @@ def _zero_guard_fallback_specs(cycle: int, syms: List[str]) -> List[Dict[str, An
     return out
 
 
+# P2-4/P2-5（D-145 接续）：registry 的 proposed 假设 → 定向 spec。
+# 按 topic/mechanism 关键词映射到现有内置/结构因子；生成时 mark_testing 回填 factors，
+# 使 evolve 末尾 sync_cycle 能按因子名把终审结果匹配回假设（validated / falsified）。
+_HYPOTHESIS_FACTOR_MAP: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
+    (("funding", "资金费"), ("funding_crowding", "funding_momentum")),
+    (("open interest", "open_interest", " oi ", "oi_", "持仓量"), ("oi_price_divergence", "funding_crowding")),
+    (("basis", "基差", "premium", "contango"), ("basis_mean_reversion", "funding_crowding")),
+    (("pair", "spread", "cointegrat", "配对", "价差", "stat arb"), ("pair_spread_zscore", "btc_lead_lag")),
+    (("lead", "lag", "领先", "spillover"), ("btc_lead_lag", "pair_spread_zscore")),
+    (("session", "open drift", "开盘", "intraday", "time-of-day"), ("session_open_drift", "funding_crowding")),
+)
+MAX_DIRECTED_SPECS_PER_CYCLE = 2
+
+
+def _map_hypothesis_factors(hyp: Dict[str, Any]) -> List[str]:
+    text = " " + " ".join(
+        str(hyp.get(k) or "") for k in ("topic", "mechanism", "title", "summary")
+    ).lower() + " "
+    for kws, facs in _HYPOTHESIS_FACTOR_MAP:
+        if any(kw in text for kw in kws):
+            return [f for f in facs if f in _STRUCTURAL_BUILTIN_FACTORS]
+    return []
+
+
+def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_PER_CYCLE,
+                               registry_path: Any = None) -> List[Dict[str, Any]]:
+    """从 registry proposed 假设生成 ≤limit 条定向 factor_combo spec 并 mark_testing。
+
+    不做标的展开（每假设 1 条），避免抬高 DSR 的 N。失败显式降级为空列表。
+    """
+    lim = max(0, min(int(limit or 0), MAX_DIRECTED_SPECS_PER_CYCLE))
+    if lim <= 0:
+        return []
+    try:
+        import hypothesis_registry as _hr
+        cands = _hr.next_proposed(limit=10, path=registry_path)
+    except Exception as e:  # noqa: BLE001
+        return _degrade("directed_hypothesis", e, "no_directed_specs", [])
+    tfs = [t for t in ("1h", "15m", "4h") if t in CRYPTO_TFS] or list(CRYPTO_TFS)
+    out: List[Dict[str, Any]] = []
+    for hyp in cands:
+        if len(out) >= lim:
+            break
+        facs = _map_hypothesis_factors(hyp)
+        if len(facs) < 2:
+            continue
+        fa, fb = facs[0], facs[1]
+        prop = {
+            "template": "factor_combo",
+            "symbol": "BTCUSDT",
+            "tf": tfs[len(out) % len(tfs)],
+            "params": {
+                "factors": [
+                    {"name": fa, "weight": 0.6, "direction": 1, "params": {}},
+                    {"name": fb, "weight": 0.4, "direction": 1, "params": {}},
+                ],
+                "method": "weighted_score",
+                "score_threshold": 0.65,
+                "state_gate": None,
+                **_atr_exit_variant(),
+            },
+            "rationale": f"[HYP-DIRECTED] {hyp.get('id')}: {str(hyp.get('topic') or '')[:80]}",
+            "microstructural_hypothesis": str(hyp.get("mechanism") or hyp.get("topic") or "")[:200],
+        }
+        try:
+            norm_s = _normalize(prop)
+        except Exception as e:  # noqa: BLE001
+            log.warning("directed_hypothesis: normalize failed for %s: %s", hyp.get("id"), e)
+            norm_s = None
+        if not norm_s:
+            continue
+        try:
+            _hr.mark_testing(hyp.get("id"), cycle=cycle, path=registry_path, factors=[fa, fb])
+        except Exception as e:  # noqa: BLE001
+            log.warning("directed_hypothesis: mark_testing failed for %s: %s", hyp.get("id"), e)
+            continue
+        out.append(norm_s)
+    if out:
+        log.info("directed_hypothesis: cycle=%s 生成 %d 条定向 spec", cycle, len(out))
+    return out
+
+
 def _apply_hypothesis_budget(specs: List[Dict[str, Any]], cycle: int = 0) -> List[Dict[str, Any]]:
     """P3 anti-DSR hypothesis budget: drop specs whose constituent factors are ALL falsified
     or whose hypothesis/rationale explicitly matches a falsified mechanism (fail-safe guard)."""
@@ -3160,6 +3242,15 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
                  _before, len(_uniq))
     _uniq = _apply_hypothesis_budget(_uniq, cycle=_cycle)
     specs = _apply_spec_cap(_uniq, cycle=_cycle, syms=_syms)
+    # P2-4/P2-5：cap 之后追加 ≤2 条假设定向 spec（不被 cap 挤掉、不做标的展开，N 至多 +2）
+    try:
+        _seen_k = {spec_key(s) for s in specs}
+        for _ds in _directed_hypothesis_specs(cycle=_cycle):
+            if spec_key(_ds) not in _seen_k:
+                _seen_k.add(spec_key(_ds))
+                specs.append(_ds)
+    except Exception as e:  # noqa: BLE001
+        _degrade("directed_hypothesis_merge", e, "skip_directed_specs")
     # D-131：analyze 的机器动作在此生效（隔离 => 丢弃；权重 => ±0.1 后归一）
     specs, _aa_stats = _apply_analysis_actions(specs, _cycle)
     if not specs:

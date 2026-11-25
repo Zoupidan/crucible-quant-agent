@@ -462,7 +462,8 @@ class TestKnowledgeNode(unittest.TestCase):
             #   锚值 = 本次改动后的实测 md5（`py -3.11 -c "import hashlib;..."`）。
             # D-145（2026-11-26）：P2/P3 接入 hypothesis_registry.sync_cycle + portfolio_engine.evaluate_validated_portfolio
             #   及 needs_research_refresh 闭环路由，未改门槛/模板环；old 6fbb5e4e1aa95af0116fbc8b480f486b。
-            "trading/agent/nodes/evolve.py": "a6654c79d09159595cfb79a76b456536",
+            # D-145 接续（2026-11-26）：P3-3 终审通过持久化 OOS 收益 + evolve_from_pop 传 returns_by_key。
+            "trading/agent/nodes/evolve.py": "dc35ee72aa3eb45fb8a647fda71eb6c6",
             # D-084 同批第三份：worker_pipeline.py 亦属禁区且本轮合法改过（铁律 17 要求
             #   「改禁区文件必须同时确认 ① tag 回滚点 ② 在 D-006 锚清单内」）。
             #   锚覆盖由 7 个文件扩到 9 个 —— 仍不覆盖全部 20 禁区文件（AGENTS.md §9 #18）。

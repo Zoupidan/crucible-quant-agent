@@ -536,20 +536,30 @@ def mark_testing(
     signal_file: str = "",
     cycle: int = 0,
     path: Optional[Union[str, Path]] = None,
+    factors: Optional[Iterable[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Mark a hypothesis as testing and bind its compiled signal_file/factor stem."""
+    """Mark a hypothesis as testing and bind its compiled signal_file/factor stem.
+
+    `factors`（P2-4/P2-5）：strategy 定向 spec 直接用内置/结构因子时，回填因子名，
+    使 sync_cycle 能按因子名把 trials 结果匹配回本假设（否则 factors 永为 []）。
+    """
     reg = load_registry(path=path)
     target = None
     sig = str(signal_file or "").strip()
     stem = Path(sig).stem if sig else ""
+    extra = _clean_str_list(list(factors or []), limit=16, max_len=80)
     for entry in reg:
         if entry.get("id") == hyp_id:
             entry["status"] = "testing"
             entry["updated_cycle"] = _safe_int(cycle, 0)
+            entry.setdefault("factors", [])
             if sig:
                 entry["signal_file"] = sig
             if stem and stem not in entry["factors"]:
                 entry["factors"].append(stem)
+            for f in extra:
+                if f not in entry["factors"]:
+                    entry["factors"].append(f)
             target = entry
             break
     if target is not None:

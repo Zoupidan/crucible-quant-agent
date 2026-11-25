@@ -454,6 +454,7 @@ def _manifest(entry):
         "author": "HK Research Agent",
         "source": "imported",
         "research_key": population.key_of(spec),
+        "template": tpl,
         "order_type": "market",
         "timeframes": [tf],
         "risk": {
@@ -504,6 +505,12 @@ def _load_factor_combo():
         return fc
 
 
+def _load_backtest_lib():
+    _load_factor_combo()  # 复用同一 sys.path 回退逻辑
+    import backtest_lib as bl
+    return bl
+
+
 def _causal_rel_atr(bars, period=14):
     if not bars or len(bars) < 2:
         return None
@@ -537,7 +544,42 @@ class StrategyEntry(BaseStrategyEntry):
         fc = _load_factor_combo()
         exec_params = dict(self.DEFAULT_PARAMS if params is None else params)
         exec_params["direction_mode"] = "long"
+        # D-146: 与 run_backtest 同构——多因子族默认纯净脉冲 + 撮合层持仓
+        if str(exec_params.get("signal_mode") or "hold").strip().lower() != "pulse":
+            exec_params["_signal_mode"] = "pulse"
         return fc.compute_signals(rows, closes, exec_params, family=self.TEMPLATE)
+
+    def _risk(self, bars, entry_px, exec_params):
+        """D-146: 与 backtest_lib._simulate 同构的单笔出场几何与杠杆。"""
+        bl = _load_backtest_lib()
+        highs = [float(b.get("high") or b["close"]) for b in bars]
+        lows = [float(b.get("low") or b["close"]) for b in bars]
+        closes = [float(b["close"]) for b in bars]
+        atr_val = bl._compute_atr14(highs, lows, closes)[-1] if bars else 0.0
+        rel_atr = min(max(atr_val / entry_px, 0.002), 0.15) if (entry_px > 0 and atr_val > 0) else 0.0
+
+        def _pick(fixed, atr_k):
+            base = float(exec_params.get(fixed) or exec_params.get(fixed + "_pct") or 0.0) or None
+            k = float(exec_params.get(atr_k) or 0.0)
+            return round(k * rel_atr, 6) if (k > 0 and rel_atr > 0) else base
+
+        sl_pct, tp_pct, trail_pct = _pick("sl", "sl_atr"), _pick("tp", "tp_atr"), _pick("trail", "trail_atr")
+        tr = float(exec_params.get("target_risk_pct") or 0.025)
+        mx = float(exec_params.get("max_leverage") or 100.0)
+        mn = float(exec_params.get("min_leverage") or 0.10)
+        lev = min(mx, max(mn, tr / max(sl_pct, 1e-6))) if sl_pct else 1.0
+        return sl_pct, tp_pct, trail_pct, round(lev, 6)
+
+    def simulate(self, bars, params=None, **kw):
+        """D-146: 逐笔复现——直接调用引擎 backtest_lib.run_backtest(mode='full')，返回 trades_detail。"""
+        bl = _load_backtest_lib()
+        p = dict(self.DEFAULT_PARAMS)
+        if params:
+            p.update(params)
+        p["direction_mode"] = "long"
+        spec = {"template": self.TEMPLATE, "symbol": self.SYMBOL, "tf": self.TF, "params": p}
+        res = bl.run_backtest(bars, spec, mode="full", **kw)
+        return list(res.get("trades_detail") or [])
 
     def compute(self, klines_dict, current_market_price, params):
         bars = klines_dict.get(self.TF, [])
@@ -552,22 +594,11 @@ class StrategyEntry(BaseStrategyEntry):
         sig = self._sig(closes, bars, exec_params)
         if len(sig) >= 2 and sig[-2] != 1 and sig[-1] == 1:
             cur_p = current_market_price if current_market_price > 0 else closes[-1]
-            rel_atr = _causal_rel_atr(bars)
-            sl_pct = float(exec_params["sl"]) if exec_params.get("sl") else (
-                round(float(exec_params["sl_atr"]) * rel_atr, 6)
-                if exec_params.get("sl_atr") and rel_atr else None
-            )
-            tp_pct = float(exec_params["tp"]) if exec_params.get("tp") else (
-                round(float(exec_params["tp_atr"]) * rel_atr, 6)
-                if exec_params.get("tp_atr") and rel_atr else None
-            )
-            trail_pct = float(exec_params["trail"]) if exec_params.get("trail") else (
-                round(float(exec_params["trail_atr"]) * rel_atr, 6)
-                if exec_params.get("trail_atr") and rel_atr else None
-            )
+            sl_pct, tp_pct, trail_pct, lev = self._risk(bars, cur_p, exec_params)
             return StrategyDecision(
                 action="LONG", confidence=$conf, entry_price=round(cur_p, 2),
-                sl_pct=sl_pct, tp_pct=tp_pct, trail_pct=trail_pct, order_type="market",
+                sl_pct=sl_pct, tp_pct=tp_pct, trail_pct=trail_pct, leverage=lev,
+                order_type="market",
                 detail=$detail_repr)
         return StrategyDecision(action="HOLD", detail="no entry signal")
 
@@ -586,8 +617,26 @@ class StrategyEntry(BaseStrategyEntry):
             if float(hold_seconds) >= max_hold_bars * tf_s:
                 return True, f"max_hold_bars exit ({max_hold_bars})"
         closes = [float(b["close"]) for b in bars]
+        # D-146: breakeven_r（与 _simulate 同构：持仓期内此前 bar 的最大有利幅度
+        # ≥ breakeven_r × 单笔风险距离后，止损线上移至 entry×1.0005）
+        be_r = float(exec_params.get("breakeven_r") or 0.0)
+        if be_r > 0 and position and hold_seconds is not None:
+            entry_px = float(position.get("entry_price") or 0.0)
+            sl_pct = position.get("sl_pct")
+            if sl_pct is None and entry_px > 0:
+                sl_pct = self._risk(bars[:-1] or bars, entry_px, exec_params)[0]
+            tf_s = _TF_SEC_MAP.get(self.TF, 3600)
+            held = int(float(hold_seconds) // tf_s)
+            prior = bars[-held:-1] if held >= 2 else []
+            if entry_px > 0 and sl_pct and prior:
+                peak = max(float(b.get("high") or b["close"]) for b in prior)
+                if peak - entry_px >= be_r * float(sl_pct) * entry_px and current_price <= entry_px * 1.0005:
+                    return True, f"breakeven exit ({be_r}R armed)"
         sig = self._sig(closes, bars, exec_params)
-        if not int(exec_params.get("ignore_signal_exit") or 0) and sig[-1] != 1:
+        _hold = str(exec_params.get("signal_mode") or "hold").strip().lower() != "pulse"
+        # 引擎 hold_mode：仅明确反向脉冲才信号出场；pulse 模式：状态离开即出场
+        _sig_off = (sig[-1] == -1) if _hold else (sig[-1] != 1)
+        if not int(exec_params.get("ignore_signal_exit") or 0) and _sig_off:
             return True, "signal exit (long state off)"
         rel_atr = _causal_rel_atr(bars)
         trail_pct = float(exec_params["trail"]) if exec_params.get("trail") else (

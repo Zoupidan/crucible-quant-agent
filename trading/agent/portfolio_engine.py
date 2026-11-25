@@ -373,6 +373,102 @@ def evaluate_validated_portfolio(
     return report
 
 
+OOS_RETURNS_DIRNAME = "oos_returns"
+OOS_RETURNS_MAX_LEN = 500
+
+
+def _oos_returns_dir(base: Optional[Union[str, Path]] = None) -> Path:
+    return Path(base) if base is not None else _evolution_dir() / OOS_RETURNS_DIRNAME
+
+
+def _safe_key_filename(key: str) -> str:
+    import hashlib
+    k = str(key or "")
+    h = hashlib.md5(k.encode("utf-8")).hexdigest()[:16]
+    head = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in k)[:60]
+    return f"{head}_{h}.json"
+
+
+def extract_oos_returns(candidate: Dict[str, Any], max_len: int = OOS_RETURNS_MAX_LEN) -> List[float]:
+    """P3-3：从终审候选的 trades_detail 中取 OOS 段逐笔净收益（按出场序）。
+
+    OOS 段 = 最后 `oos_trades` 笔（run_backtest 的 oos_trades 计数与 trades_detail 同源）。
+    无 trades_detail / oos_trades 时返回 []（调用方显式降级，不伪造序列）。
+    """
+    if not isinstance(candidate, dict):
+        return []
+    td = candidate.get("trades_detail")
+    if not isinstance(td, list) or not td:
+        return []
+    n_oos = int(_finite_float(candidate.get("oos_trades"), 0.0) or 0)
+    if n_oos <= 0:
+        return []
+    rows = [t for t in td if isinstance(t, dict)]
+    rows.sort(key=lambda t: (_finite_float(t.get("exit_bar"), 0.0) or 0.0))
+    tail = rows[-n_oos:]
+    out = [v for t in tail if (v := _finite_float(t.get("net_pnl", t.get("pnl")))) is not None]
+    cap = max(3, int(max_len or OOS_RETURNS_MAX_LEN))
+    return [round(x, 6) for x in out[-cap:]]
+
+
+def save_oos_returns(
+    key: str,
+    candidate: Dict[str, Any],
+    cycle: Any = None,
+    base_dir: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """终审通过时持久化该策略 OOS 收益序列（evolution/oos_returns/<key>.json，限长）。"""
+    if not key:
+        return None
+    series = extract_oos_returns(candidate)
+    if len(series) < 3:
+        log.warning("portfolio_engine.save_oos_returns: %s 无可用 OOS 逐笔收益(len=%d)，跳过持久化",
+                    key, len(series))
+        return None
+    d = _oos_returns_dir(base_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    target = d / _safe_key_filename(key)
+    state_mod.write_json_atomic(target, {
+        "key": str(key), "cycle": cycle, "kind": "oos_trade_net_pnl",
+        "n": len(series), "returns": series, "at": state_mod.now_iso(),
+    })
+    return target
+
+
+def load_returns_by_key(
+    keys: Sequence[str],
+    base_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, List[float]]:
+    """读取已持久化的 OOS 收益序列，供 evaluate_validated_portfolio(returns_by_key=...)。"""
+    d = _oos_returns_dir(base_dir)
+    out: Dict[str, List[float]] = {}
+    if not d.exists():
+        return out
+    for k in keys or ():
+        if not k:
+            continue
+        p = d / _safe_key_filename(str(k))
+        if not p.exists():
+            continue
+        rec = state_mod.read_json(p, None)
+        if not isinstance(rec, dict) or str(rec.get("key")) != str(k):
+            continue
+        vals = [f for x in (rec.get("returns") or []) if (f := _finite_float(x)) is not None]
+        if len(vals) >= 3:
+            out[str(k)] = vals[-OOS_RETURNS_MAX_LEN:]
+    return out
+
+
+def evaluate_from_pop(pop: Sequence[Dict[str, Any]], state: Optional[Dict[str, Any]] = None,
+                      base_dir: Optional[Union[str, Path]] = None,
+                      out_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
+    """evolve 调用入口：自动读取 validated 条目的 OOS 序列后评估组合。"""
+    keys = [_candidate_key(e) for e in (pop or ())
+            if isinstance(e, dict) and e.get("status") == "validated"]
+    rmap = load_returns_by_key(keys, base_dir=base_dir)
+    return evaluate_validated_portfolio(pop, state, returns_by_key=rmap, out_path=out_path)
+
+
 def portfolio_digest(path: Optional[Union[str, Path]] = None) -> str:
     """Return a concise 1-line summary reading `portfolio_report.json` cleanly."""
     target = _report_path(path)

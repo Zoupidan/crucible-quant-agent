@@ -444,7 +444,7 @@ class TestFinalGateWiring(unittest.TestCase):
         """D-006：台账模块只允许 import 标准库（与 tests 的 AST 扫描同口径）。"""
         import ast
         tree = ast.parse((AGENT / "trials_ledger.py").read_text(encoding="utf-8"))
-        local = {"config", "state", "trials_ledger"}
+        local = {"config", "state", "trials_ledger", "dsr_effective"}  # D-147：同仓纯标准库子模块
         bad = []
         for node in ast.walk(tree):
             mods = []

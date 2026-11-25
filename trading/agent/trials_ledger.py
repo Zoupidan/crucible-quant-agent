@@ -321,7 +321,7 @@ def record_results(results, cycle=None, stage="backtest", source="", universe_sy
         if n_dup:
             st["duplicate_count"] = int(st.get("duplicate_count", 0) or 0) + n_dup
         st["updated_at"] = _now()
-        _save_stats(st)
+        _save_stats(st); import dsr_effective; dsr_effective.clusters_update_safe(rows)  # D-147：持久化唯一结构簇（有效 N）
     else:
         dropped = 0
         if n_dup:
@@ -483,8 +483,8 @@ def expected_max_sr(n_trials, var_trials):
 def derive_dsr_inputs(state=None):
     """推导 DSR 的 (n_trials, var_trials)，并返回完整审计诊断。
 
-    n_trials  = max(台账累计 N, state.tested_count, DSR_N_FLOOR)
-                —— 台账是主路径；tested_count 是历史遗留计数的兜底；
+    [旧口径，D-147 后仅作 *_legacy 对照] n_trials = max(台账累计 N, tested_count, DSR_N_FLOOR)；
+    [D-147 现行] n_trials = max(唯一结构簇数, DSR_N_FLOOR)，var_trials = 分层去均值 MAD（见文件末 D-147 节）；
                    DSR_N_FLOOR 是**机械下限**，专门根治"state.json 丢失 → N=1 → 门禁
                    静默变成空操作"这一 fail-open（代码注释早已承诺 N>=2500，此前未执法）。
     var_trials = max(台账**保留窗口非退化样本的 MAD 稳健方差**（mad*1.4826）, DSR_VAR_TRIALS_FLOOR)
@@ -562,7 +562,7 @@ def derive_dsr_inputs(state=None):
     }
 
     # ---- 硬护栏：任何"静默退化"都必须在这里炸掉，而不是把门禁变成空操作 ----
-    assert_dsr_inputs_ok(diag)
+    import dsr_effective; n_trials, var_trials = dsr_effective.apply(diag, agg, n_tested); assert_dsr_inputs_ok(diag)  # D-147：有效 N + 分层 V（旧口径留 *_legacy）
 
     log.info(
         "[DSR] 输入审计 n_trials=%d (ledger=%d, tested_count=%d, floor=%d) | "
@@ -629,7 +629,7 @@ def assert_dsr_inputs_ok(diag):
 
 def reset():
     """清空台账（仅测试使用）。"""
-    for p in (ledger_path(), stats_path(), discards_path(), rollup_path(),
+    for p in (ledger_path(), stats_path(), discards_path(), rollup_path(), ledger_dir() / "trials_clusters.json",
               ledger_path().with_suffix(".jsonl.tmp"),
               stats_path().with_suffix(".json.tmp")):
         try:

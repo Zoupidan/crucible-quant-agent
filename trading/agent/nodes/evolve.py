@@ -318,6 +318,19 @@ def run(state, ctx):
         entry["fitness"] = round(entry["fitness"] + population.VALIDATED_BONUS, 3)  # 通过终审加分
         pop = population.upsert(pop, entry)
         newly_validated.append(entry)
+        # D-145 P3-3：持久化终审通过策略的 OOS 逐笔收益（evolution/oos_returns/，限长），
+        # 供组合引擎相关性过滤。候选缺 trades_detail 时回落到本轮 done.json 同 key 结果。
+        try:
+            import portfolio_engine as _pe
+            _src = c if c.get("trades_detail") else next(
+                (r for r in results if isinstance(r, dict) and "error" not in r
+                 and population.key_of({"template": r.get("template"),
+                                        "symbol": r.get("symbol", "BTCUSDT"),
+                                        "tf": r.get("tf", "15m"),
+                                        "params": r.get("params")}) == key), c)
+            _pe.save_oos_returns(key, _src, cycle=cyc)
+        except Exception as _e:  # noqa: BLE001
+            log.warning("portfolio_engine.save_oos_returns failed (non-fatal): %s", _e)
         _record_opinion({"cycle": cyc, "kind": "validate", "key": key, "family": fam,
                          "verdict": f"验收官放行: {reason}"})
         _audit({"action": "validate", "cycle": cyc, "key": key,
@@ -613,7 +626,7 @@ def run(state, ctx):
 
     try:
         import portfolio_engine as _pe
-        _pe.evaluate_validated_portfolio(pop, state)
+        _pe.evaluate_from_pop(pop, state)
     except Exception as _e:  # noqa: BLE001
         log.warning("portfolio_engine.evaluate_validated_portfolio failed (non-fatal): %s", _e)
 

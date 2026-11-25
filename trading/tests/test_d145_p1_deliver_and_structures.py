@@ -246,7 +246,7 @@ class TestD145MultifactorDelivery(unittest.TestCase, _SocketGuardMixin):
                 # Bit-for-bit parity with factor_combo.compute_signals(..., direction_mode="long")
                 p = dict(e["spec"]["params"])
                 d_sig = inst._sig(closes, bars, p)
-                r_sig = fc.compute_signals(bars, closes, dict(p, direction_mode="long"), family=tpl)
+                r_sig = fc.compute_signals(bars, closes, dict(p, direction_mode="long", _signal_mode="pulse"), family=tpl)  # D-146
                 self.assertEqual(d_sig, r_sig)
 
                 # Test compute() and evaluate_exit()
@@ -259,7 +259,7 @@ class TestD145MultifactorDelivery(unittest.TestCase, _SocketGuardMixin):
                     self.assertIsNotNone(long_dec.sl_pct)
                     self.assertIsNotNone(long_dec.tp_pct)
 
-                with mock.patch.object(inst, "_sig", return_value=[1] * (len(bars) - 1) + [0]):
+                with mock.patch.object(inst, "_sig", return_value=[1] * (len(bars) - 1) + [-1]):  # D-146 hold: reverse pulse exits
                     should_exit, reason = inst.evaluate_exit(
                         {"entry_price": closes[-2]}, closes[-1], {"1h": bars}, 3600, p
                     )
