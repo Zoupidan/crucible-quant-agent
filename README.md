@@ -5,7 +5,7 @@
 自主运行 **因子学习 → 假设生成 → 多核并行回测 → 归因分析 → 对抗质询 → 权重优化 → 孤岛稳健性对照 → 终审淘汰与种群进化 → 有界自改代码与审计** 11 节点闭环。
 
 > **核心红线**：纯研究引擎——**不托管资金、不直连交易所下单**。
-> 当前代码版本：`v5.1`（`trading/agent/config.py::CODE_VERSION`）｜运行态位于 JP-Osaka VPS（目前按用户指令停机待命，见 [`docs/OPS_20261110_VPS_JP_Osaka.md`](file:///d:/Box/HK-交易Agent交接/docs/OPS_20261110_VPS_JP_Osaka.md)）。
+> 当前代码版本：`v5.1`（`trading/agent/config.py::CODE_VERSION`）｜运行态位于 JP-Osaka VPS（当前运行中：2026-11-26 实测 `trading-agent` / `trading-tg-ceo` / `trading-alt-data.timer` 三服务 active，cycle≈18058，validated_count=0，见 [`docs/OPS_20261110_VPS_JP_Osaka.md`](file:///d:/Box/HK-交易Agent交接/docs/OPS_20261110_VPS_JP_Osaka.md)）。
 
 ---
 
@@ -38,16 +38,16 @@
 │   ├── bug_fix_log.md                 # 历次缺陷修复、回滚点与验证记录
 │   └── claims_ledger.md               # 结论审计轨迹（只增不改 + SHA1 哈希链）
 └── trading/
-    ├── DECISIONS.md                   # 董事会裁定宪法（D-001 ~ D-138，唯一权威）
+    ├── DECISIONS.md                   # 董事会裁定宪法（D-001 ~ D-146，唯一权威）
     ├── agent.env.example              # 环境变量模板（真实凭据不入库）
     ├── quarantine_lookahead.py        # 前视因子离线隔离应急脚本
     ├── _research/                     # 独立统计研究工具（btgates / calib_pbo）
-    ├── agent/                         # 核心引擎（52 模块 + nodes/ 15 节点 + signals_custom/ 854 插件）
-    ├── deploy/                        # systemd unit 与看门狗部署文件（12 项）
+    ├── agent/                         # 核心引擎（55 模块 + nodes/ 16 文件（含 `__init__`） + signals_custom/ 854 插件）
+    ├── deploy/                        # systemd unit 与看门狗部署文件（15 项，含 trading-tg-ceo.service、trading-alt-data.{service,timer}）
     ├── knowledge/                     # 因子/知识库索引（library.md / factor_library.md / c502 样本）
-    ├── scripts/                       # 运维、基准复算、缓存探针、孤儿/密钥扫描脚本（22 项）
+    ├── scripts/                       # 运维、基准复算、缓存探针、孤儿/密钥扫描脚本（23 项，含 collect_alt_data.py）
     ├── tools/                         # 代码级静态审计工具（audit_bare_except / audit_silent_degradation）
-    └── tests/                         # 全量单元测试与 Gate 15 零写入/零联网护栏（109 个 test_*.py）
+    └── tests/                         # 全量单元测试与 Gate 15 零写入/零联网护栏（124 个 test_*.py）
 ```
 
 > **未入库目录**（见 [`.gitignore`](file:///d:/Box/HK-交易Agent交接/.gitignore)）：`agent.env*`、`*.pem`、`trading/data/`、`trading/state/`、`trading/logs/`、`trading/evolution/`、`trading/backtests/`、`trading/strategies/` 以及本地离线快照/草稿均被明确排除，仓库不含任何密钥与运行期二进制垃圾。

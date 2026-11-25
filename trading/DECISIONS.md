@@ -5282,3 +5282,166 @@ N1 百分比网格反向净化｜N2 wp 种子纯化｜N3 5m 结构性 ATR（i%2�
 - **B3 `_mechanic_harden` 丢弃上游显式固定值**：**不做**。ATR 注入不可关闭是 D-136 的裁定（②③）；给它加开关＝门禁基线迁移。该行为已由 §96③ 与 `lock_a` 钉死、并在 bug_fix_log 认账。
 
 **⑤ 结论**：A 组（A1/A1b/A2/A3/A4）与 B 组（B1/B2/B3）**全部结案**，无挂账项；D-137 的剩余工作只有「等 ≥30 轮后用 `atr_in` 出一次零轮归因报告」，它不再是需要裁定的未闭合项，而是**例行观测**。
+
+---
+
+## 99. D-138（日期待补证）— `15m+factor_consensus` 引导 / 负 OOS 僵尸驱逐（R2）/ 周频次基线 TPY≥52
+
+**授权来源**：待补证（提交早于 `c502663`，本次未取证其提交信息）。
+**改动范围**：待补证；据 `CODEMAP.md` 与 `AGENTS.md` 旧状态表，涉及 `nodes/strategy.py`（15m+factor_consensus 烧透避让与引导）、`population.py` / `evolve_pop.py`（超时负 OOS 僵尸驱逐 R2）、`evolve_gate.py`（TPY≥52）。
+
+### 1. 裁定
+待补证（仅能确认上述三项已合入并同步双端，见旧 `AGENTS.md` §5 第 2 行）。
+### 2. 验收
+待补证。
+### 3. 明确不做
+待补证。
+### 4. 已知未闭合
+① 原条目内容未在本宪法落盘，需按原提交补写；② 线上漏斗通过率观察结论待补证。
+### 5. 回滚
+`git revert <D-138 提交>`（提交号待补证）。
+
+---
+
+## 100. D-139（2026-11-23）— 因子饥饿自愈 / D-060 崩溃循环升级 / 日内 CEO 评审 / 300c 摘要短路 / Crypto+TradFi 提示词
+
+**授权来源**：待补证。**提交**：`297e69c`（前置 `8b04ec9`：universe 纳入 `TRADIFI_PERPETUAL`，120d 下限 + quote_volume 排名，`scripts/{_universe_probe,build_universe_schedule,fetch_universe_1d,universe_1d_refresh}.py` + `tests/test_universe_tradfi.py`）。
+**改动范围**：`ceo_review.py`、`main.py`、`nodes/learn.py`、`nodes/strategy.py`、`state.py`、`worker_pipeline.py`、`tests/test_knowledge.py`；新测试 `tests/test_d139_starvation_ceo_fixes.py`（+568/−27）。
+
+### 1. 裁定
+按提交信息：① 修复因子饥饿（strategy 候选池枯竭自愈）；② D-060 崩溃循环升级处置（`main.py`）；③ 日内 CEO 评审（`ceo_review.py`）；④ 300 cycle 摘要短路；⑤ 提示词覆盖 Crypto+TradFi 两类标的。具体阈值与行为细节待补证。
+### 2. 验收
+`tests/test_d139_starvation_ceo_fixes.py` 新增（项数与结果待补证）；`test_knowledge.py` D-006 哈希随禁区 `worker_pipeline.py` 更新。
+### 3. 明确不做
+待补证。
+### 4. 已知未闭合
+线上效果待补证。
+### 5. 回滚
+`git revert 297e69c`（如需同时回退 universe：`git revert 8b04ec9`），并同步回退 `test_knowledge.py` 的 `expected_hashes`。
+
+---
+
+## 101. D-140（2026-11-25）— analyze 提示词压缩 / notify·ladder·CEO 治理修复 / 自主日报 / DeepSeek 计价
+
+**授权来源**：待补证。**提交**：`47dc0d9`。
+**改动范围**：`ceo_review.py`、`daily_report.py`（重写，918 行改动）、`main.py`、`nodes/analyze.py`、`nodes/learn.py`、`nodes/strategy.py`、`relax_ladder.py`、`stats.py`、`token_usage.py`、`tests/test_knowledge.py`；新测试 `test_d140_daily_report_pricing.py`、`test_d140_token_notify_governance.py`（+1934/−513）。
+
+### 1. 裁定
+按提交信息：① 压缩 analyze 节点提示词；② 修复通知、放宽阶梯（`relax_ladder.py`）与 CEO 治理链路；③ 自主日报（`daily_report.py`）；④ `token_usage.py` 引入 DeepSeek 计价。细节待补证。
+### 2. 验收
+两个新测试文件（结果待补证）。
+### 3. 明确不做
+待补证。
+### 4. 已知未闭合
+放宽阶梯改动对线上门槛的实际影响见 D-146 §4③（OOS E 门槛实为 +0.15R）；其余待补证。
+### 5. 回滚
+`git revert 47dc0d9`。
+
+---
+
+## 102. D-141（2026-11-25）— Telegram CEO 双向桥 `tg_ceo_bridge`
+
+**授权来源**：待补证。**提交**：`2ccc891`（主体）、`d103495`（空 `req_id` 守卫 + 测试隔离 board_request）、`a55df04`（systemd 直启时 nodes 目录入 `sys.path`）、`afb51b9`（近 6h 上下文 + 自然对话回复）、`9682389`（支持 `zone_proposal` 裁定，经 worker tier 人性化回复）；同期 `5715130`（`AGENTS.md` 改为分层测试，小改不强制全量）。
+**改动范围**：新模块 `agent/tg_ceo_bridge.py`（初版 1114 行）、新单元 `deploy/trading-tg-ceo.service`、新测试 `tests/test_d141_tg_ceo_bridge.py`；`test_red_team_full_code_adversarial.py` 登记新模块。
+
+### 1. 裁定
+新增独立 systemd 服务承载 CEO↔Telegram 双向通道：接收消息、带近 6h 运行上下文回复、可对 `zone_proposal` 作裁定；空 `req_id` 不得落盘。
+### 2. 验收
+`test_d141_tg_ceo_bridge.py`（各提交递增用例，结果待补证）；线上 2026-11-26 实测 `trading-tg-ceo` active。
+### 3. 明确不做
+待补证。
+### 4. 已知未闭合
+待补证。
+### 5. 回滚
+`git revert 9682389 afb51b9 a55df04 d103495 2ccc891` + VPS `systemctl disable --now trading-tg-ceo`。
+
+---
+
+## 103. D-142（2026-11-25）— TG CEO 多行 JSON 解析修复 / 解锁 1h·4h 多模板搜索空间
+
+**授权来源**：待补证。**提交**：`397e5df`。
+**改动范围**：`nodes/strategy.py`、`tg_ceo_bridge.py`；测试 `test_d141_tg_ceo_bridge.py`、新增 `test_d142_multitf_search_space.py`（+526/−34）。
+
+### 1. 裁定
+① CEO 回复中的多行 JSON 可被正确解析；② strategy 搜索空间从单一周期解锁到 1h/4h 多模板。
+### 2. 验收
+`test_d142_multitf_search_space.py`（结果待补证）。
+### 3. 明确不做 / 4. 已知未闭合
+待补证。
+### 5. 回滚
+`git revert 397e5df`。
+
+---
+
+## 104. D-143 / D-143b（2026-11-26）— 系统瓶颈审计：现代出场 / 非 OHLCV 因果数据 / learn·knowledge 复健 / worker 松绑
+
+**授权来源**：待补证（审计依据 `docs/SYSTEMIC_BOTTLENECK_AUDIT_20261126.md`）。**提交**：`8623090`、`6ba5ead`（D-143b）；VPS `1fa7205`。
+**改动范围**：`backtest_lib.py`、`factor_combo.py`、`factor_eval.py`、`nodes/{challenge,knowledge,learn,strategy}.py`、`params.py`、`signal_sandbox.py`、`worker_pipeline.py`；新测试 `test_d143_exit_and_funnel.py`、`test_d143_learn_knowledge_rehab.py`、`test_d143_non_ohlcv_and_workers.py`；台账 `bug_fix_log.md` / `claims_ledger.md` 大幅重排。
+
+### 1. 裁定
+① 现代化出场键 `breakeven_r` / `ignore_signal_exit` / `max_hold_bars`；② 22/22 标的资金费率回填；③ 4 个结构因子 + 沙箱 `aux` 通道；④ learn 维护模式与知识库增量编译；⑤ worker/challenge 解封；⑥ D-143b：`knowledge.py` 的 combo_structure 扫描按 `population.json` 指纹缓存。终审底线一律不放宽。
+### 2. 验收
+三个新测试文件（结果待补证）；VPS 部署于 `1fa7205`。
+### 3. 明确不做
+不放宽任何终审底线（HANDOFF §1）。
+### 4. 已知未闭合
+RedVerifier 对 `funding_crowding` / `session_open_drift` 报「源码不可定位」，前视扫描降级（HANDOFF §4.2）。
+### 5. 回滚
+`git revert 6ba5ead 8623090`，同步回退 D-006 `expected_hashes` 并重新 `guard.grant()`。
+
+---
+
+## 105. D-144 / D-144b（2026-11-26）— 终态规格 / P0 `_symbol` 修复 / arXiv 真实研究 / 6h 另类数据采集 / CEO 简报感知
+
+**授权来源**：待补证。**提交**：`6a3400c`、`93f5852`（D-144b）；VPS `bb6d5ce`。
+**改动范围**：新文档 `docs/AUTONOMOUS_RESEARCH_ENDSTATE_SPEC.md`；`ceo_review.py`、`nodes/learn.py`、`nodes/strategy.py`、`tg_ceo_bridge.py`；新脚本 `scripts/collect_alt_data.py`、新单元 `deploy/trading-alt-data.{service,timer}`；新测试 `test_d144_alt_data_and_ceo_brief.py`、`test_d144_p0_research_and_symbol_fix.py`。
+
+### 1. 裁定
+① strategy 结构过滤预检透传 `_symbol/_tf`；② learn 接入纯标准库 arXiv q-fin 论文 + 行情快照；③ 6h 定时采集 funding/oi/taker_ls/top_pos_ls/top_acct_ls/cross_basis；④ CEO 可见 `evolution/engineering_briefs.json`；⑤ D-144b：`refresh_research_briefs` 的 `chat_search max_tokens=3000`（推理预算）。
+### 2. 验收
+两个新测试文件（结果待补证）；VPS `research_briefs` 含真实 arXiv（HANDOFF §2.1 P2-3 ✅）；`trading-alt-data.timer` active。
+### 3. 明确不做
+待补证。
+### 4. 已知未闭合
+`backtest_lib`/`worker_pipeline` 回测路径 `_symbol` 注入当时未在线上确认（由 D-146 定位到真实根因为覆盖地板）；CEO D-143/D-144 简报线上确认待补证。
+### 5. 回滚
+`git revert 93f5852 6a3400c` + VPS `systemctl disable --now trading-alt-data.timer`。
+
+---
+
+## 106. D-145 / D-145b（2026-11-26）— P1–P3：多因子交付 / 高阶结构因子 / 假设闭环 / 组合引擎 / CEO 接线
+
+**授权来源**：待补证。**提交**：`9a69674`、`27e0551`（D-145b）；交接 `f18c7ff`、`c2436fb`；VPS `809f951`。禁区授权 `guard.grant(['deliver.py','worker_pipeline.py','nodes/evolve.py'], ..., 'D-145')`，2026-11-27 05:15 到期。
+**改动范围**：`deliver.py`、`factor_combo.py`、`params.py`、`nodes/{evolve,learn,self_improve,strategy}.py`、`worker_pipeline.py`、`ceo_review.py`、`tg_ceo_bridge.py`；新模块 `hypothesis_registry.py`、`portfolio_engine.py`；新测试 `test_d145_p1_deliver_and_structures.py`、`test_d145_p2_hypothesis_loop.py`、`test_d145_p3_portfolio_and_wiring.py`（+4045/−52）。
+
+### 1. 裁定
+① P1：`deliver.py` 支持 `factor_combo`/`factor_rank`/`factor_consensus` 打包（`_SIG_SOURCES` 8 老键与两道硬闸不变）；新增因子 `pair_spread_zscore` / `oi_price_divergence` / `basis_mean_reversion` 与可选 `event_gate`（默认关）；② P2：`hypothesis_registry` 状态机（3 败转 falsified，上限 200）、`prune_stale_implement_queue`（>500 cycle 归档）、`hypotheses_block`；③ P3：`portfolio_engine`（|ρ|<0.50 正交 + 反波动率），evolve 每轮末尾 `sync_cycle` + 组合评估（失败只记日志）；CEO 可见 `hypothesis_summary` / `portfolio_digest`；④ D-145b：新模块登记 D-006 stdlib 守卫，隔离 learn/ceo_review 测试副作用。
+### 2. 验收
+本地全量 `Ran 1691 tests — OK (skipped=13, expected failures=1)`，gate15 0 real socket；`secret_scan` 0；VPS 定向 24 + D-006 2 项 OK；18 文件 SHA1 一致；05:19 重启三服务 active（cycle=18053）。
+### 3. 明确不做
+终审底线不放宽；真正双腿配对、横截面轮动、小样本快筛、族冷却未做（HANDOFF §2.1）。
+### 4. 已知未闭合
+见 HANDOFF §2.1：P1-1b 收益对账 ❌；P1-2a/2c 仅因子/过滤门；P2-4/P2-5 假设不回填因子名 ⇒ 永不证伪；P2-6 pending 13 未归零；P3-3 未传 `returns_by_key` ⇒ 相关性过滤不生效；manifest `template` 字段为 None；CEO D-145 简报未发。
+### 5. 回滚
+本地 `git tag pre-d145-p1p2p3-20261126`；VPS `/home/ubuntu/backup_d145_20261126/` + git 回退 `bb6d5ce`；同步回退 `test_knowledge.py` `expected_hashes` 并重新 `guard.grant()`。
+
+---
+
+## 107. D-146（2026-11-26）— 流因子覆盖地板整体清零修复：可见降级 + 缺 `_symbol` fail-closed
+
+**授权来源**：待补证（HANDOFF §4.1-2 指派的优先级 1）。**提交**：`bdc1604`。
+**改动范围**：`trading/agent/factor_combo.py`（+64/−10）+ 新测试 `tests/test_d146_flow_factor_visibility.py`（123 行）；非禁区，零新建业务模块。
+
+### 1. 裁定
+① **根因**：`oi_price_divergence` / `basis_mean_reversion` 末尾 `covered < 0.5*n ⇒ return [0.0]*n`。OI 仅约 30 天滚动、回测窗口数年 ⇒ 覆盖率恒 <50% ⇒ 覆盖段内真实信号也被整体抹零；线上 BTC/ETH/SOL 实测非零率 **0.0%**。D-145 冒烟时非零正常是因为只取了 600 根（窗口短于数据覆盖）。
+② **修法**：覆盖段输出真实值、段外为 0；`covered < n` 或数据缺失时 `[FACTOR-DEGRADED]` 告警，按 (因子, symbol, tf) 去重只告一次（AGENTS.md「降级必须可见」）。
+③ **fail-closed**：`_symbol` 为空且无 `_oi_rows`/`_basis_rows` 注入 ⇒ `raise ValueError`（D-015），不再静默返回 0；无 `rows` 同样 raise。
+④ 新增诊断函数 `flow_factor_coverage(name, rows, params)` 返回非零 bar 占比。
+### 2. 验收
+`tests/test_d146_flow_factor_visibility.py`（新增）；上线后最近 400 根覆盖率 **OI 0.97 / 基差 0.47**；VPS 备份 `/home/ubuntu/backup_d146_20261126/`。用例数与 VPS 提交号待补证。
+### 3. 明确不做
+不改覆盖段外的取值语义（仍为 0，而非插值/前向填充，避免前视）；不改终审门槛。
+### 4. 已知未闭合
+① 长窗口回测中覆盖段只占尾部 ⇒ 因子在早期样本为 0，IC/终审评估对其天然不利，需随数据累积复评；② fail-closed 后若某回测路径确实漏传 `_symbol` 将显式报错——需观察线上日志是否出现该 ValueError；③ **另记**：线上 OOS E 门槛实为 **+0.15R**（放宽阶梯生效），而代码注释写 0.20R，注释与实效不一致，待单独裁定是否修注释。
+### 5. 回滚
+`git revert bdc1604`；VPS 用 `/home/ubuntu/backup_d146_20261126/` 还原 `factor_combo.py` 并重启 `trading-agent`。
