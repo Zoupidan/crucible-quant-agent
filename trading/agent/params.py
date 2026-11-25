@@ -61,6 +61,9 @@ BOUNDS = {
     # 不在它的超参被搜得更细。z-score 由 factor_combo 下游既有
     # `synthesize_continuous_score(z_window=…)` 统一做，此处不重复造。
     "funding_crowding": [("lag_periods", 1, 6, True)],
+    "funding_momentum": [("fast_periods", 1, 6, True), ("slow_periods", 6, 30, True)],
+    "session_open_drift": [("session_utc", 0, 23, True), ("window_hours", 1, 6, True), ("lookback", 3, 24, True)],
+    "btc_lead_lag": [("lookback", 2, 24, True), ("lag_bars", 1, 6, True)],
     "combo": [],
     # factor_combo（多因子组合中台）：嵌套因子列表 + 权重 + 门禁 + 阈值
     "factor_combo": [],
@@ -70,10 +73,9 @@ BOUNDS = {
 COMBO_COMPONENTS = ["sma_cross", "ema_cross", "rsi_reversion",
                     "bollinger_breakout", "momentum",
                     "liquidity_grab", "orderflow_imbalance", "iceberg_detection",
-                    # D-083：资金费率 = 第一个**不来自价格/成交量**的信息源。
-                    # 其余 8 个分量的实测签名只吃 closes/highs/lows/vols
-                    # ⇒ 有效信息维度约 3~4，不是 8（见 D-079 同型病）。
-                    "funding_crowding"]
+                    # D-083 / D-143：非 OHLCV 结构因子（资金费率拥挤度/动量、开盘时段漂移、BTC 领先滞后）
+                    "funding_crowding", "funding_momentum",
+                    "session_open_drift", "btc_lead_lag"]
 
 # v5.0 §2.2.2（D-135，陷阱#2）：可选出场键白名单扩容——ATR 自适应出场 +
 # 追踪激活缓冲 + 入场确认。旧表仅 tp/sl/trail 三键 ⇒ challenge/optimize 生成的
@@ -81,15 +83,18 @@ COMBO_COMPONENTS = ["sma_cross", "ema_cross", "rsi_reversion",
 # 即被静默删光，ATR 升级形同虚设。值 = (下界, 上界, 类型)；float 夹到 4 位小数，
 # int 转整型（_clamp 既有口径）。tp 下界 0.005→0.01 对齐规格书契约。
 OPTIONAL_BOUNDS = {
-    "tp":               (0.01,   0.20,  float),
-    "sl":               (0.005,  0.15,  float),
-    "trail":            (0.012,  0.10,  float),
-    "trail_act":        (0.003,  0.20,  float),
-    "sl_atr":           (0.50,   6.00,  float),
-    "tp_atr":           (1.00,  18.00,  float),
-    "trail_atr":        (0.50,   8.00,  float),
-    "confirm_pct":      (0.0005, 0.03,  float),
-    "confirm_max_wait": (1,      12,    int),
+    "tp":                 (0.01,   0.20,  float),
+    "sl":                 (0.005,  0.15,  float),
+    "trail":              (0.012,  0.10,  float),
+    "trail_act":          (0.003,  0.20,  float),
+    "sl_atr":             (0.50,   6.00,  float),
+    "tp_atr":             (1.00,  18.00,  float),
+    "trail_atr":          (0.50,   8.00,  float),
+    "breakeven_r":        (0.0,    3.0,   float),
+    "ignore_signal_exit": (0,      1,     int),
+    "max_hold_bars":      (0,      168,   int),
+    "confirm_pct":        (0.0005, 0.03,  float),
+    "confirm_max_wait":   (1,      12,    int),
 }
 # 内部遍历视图（与旧 4 元组表同构 (name, lo, hi, is_int)）：本模块全部循环点
 # 改走它，避免对 dict 直接解包；键序 = 表序，距离/变异/交叉行为逐字不变。

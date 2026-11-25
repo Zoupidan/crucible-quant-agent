@@ -5,15 +5,16 @@
 2. 数据契约：每个条目携带标准 factor_meta 元数据规范 (公式/因子类型/数据依赖/适用状态/失效条件)。
 3. 标的池契约：适配 Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品按 30 日成交额动态排序）5m/15m/1h/4h 周期。
 """
+import datetime as dt
 import json
 import os
 import re
 import time
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
-from config import D_EVOLUTION, D_KNOWLEDGE_ENTRIES, D_SIGNALS_CUSTOM, D_STRATEGIES
+from config import D_EVOLUTION, D_KNOWLEDGE, D_KNOWLEDGE_ENTRIES, D_SIGNALS_CUSTOM, D_STRATEGIES
 import config
 import llm
 from state import now_iso, read_json, slugify, write_json_atomic
@@ -22,7 +23,60 @@ IMPLEMENT_QUEUE = D_EVOLUTION / "implement_queue.json"
 #: 因子池目录（进货的"仓库"）与采购单
 SIGNALS_DIR = Path(D_SIGNALS_CUSTOM)
 PROCUREMENT_FILE = D_EVOLUTION / "procurement.json"
+RESEARCH_BRIEFS_FILE = D_KNOWLEDGE / "research_briefs.json"
+WORKER_HYPOTHESES_FILE = D_EVOLUTION / "worker_hypotheses.json"
+_IMPORT_D_KNOWLEDGE = D_KNOWLEDGE
+_IMPORT_D_EVOLUTION = D_EVOLUTION
+_IMPORT_RESEARCH_BRIEFS_FILE = RESEARCH_BRIEFS_FILE
+_IMPORT_WORKER_HYPOTHESES_FILE = WORKER_HYPOTHESES_FILE
+RESEARCH_COOLDOWN_S = 6 * 3600
+RESEARCH_BRIEFS_MAX = 12
+DEFAULT_SURFACE_TFS = ("1h", "4h", "15m")
+BUILTIN_STRUCTURAL_FACTORS = (
+    "funding_crowding",
+    "funding_momentum",
+    "session_open_drift",
+    "btc_lead_lag",
+)
 log = logging.getLogger("learn")
+
+
+def _research_briefs_path() -> Path:
+    if RESEARCH_BRIEFS_FILE != _IMPORT_RESEARCH_BRIEFS_FILE:
+        return Path(RESEARCH_BRIEFS_FILE)
+    if D_KNOWLEDGE != _IMPORT_D_KNOWLEDGE:
+        return Path(D_KNOWLEDGE) / "research_briefs.json"
+    return Path(RESEARCH_BRIEFS_FILE)
+
+
+def _worker_hypotheses_path() -> Path:
+    if WORKER_HYPOTHESES_FILE != _IMPORT_WORKER_HYPOTHESES_FILE:
+        return Path(WORKER_HYPOTHESES_FILE)
+    if D_EVOLUTION != _IMPORT_D_EVOLUTION:
+        return Path(D_EVOLUTION) / "worker_hypotheses.json"
+    return Path(WORKER_HYPOTHESES_FILE)
+
+
+def _read_procurement() -> Dict[str, Any]:
+    try:
+        proc = read_json(PROCUREMENT_FILE, {})
+        return proc if isinstance(proc, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _ceo_procurement_forbids_forging(proc: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when CEO procurement exists from ceo_review and forbids forging."""
+    p = _read_procurement() if proc is None else (proc if isinstance(proc, dict) else {})
+    if p.get("source") != "ceo_review":
+        return False
+    need = bool(p.get("need"))
+    status = str(p.get("status") or "").strip().lower()
+    try:
+        want = int(p.get("want") or 0)
+    except (TypeError, ValueError):
+        want = 0
+    return (not need) or (status in ("idle", "unanswered")) or (want <= 0)
 
 FACTOR_TOPICS = [
     "WorldQuant 101 与 Crypto/TradFi 混合永续量价因子表达式构建 (ts_rank, ts_corr, ts_std, ts_mean)",
@@ -197,9 +251,11 @@ def try_register_factor(entry: Dict[str, Any]):
     try:
         path.write_text(code if code.endswith("\n") else code + "\n", encoding="utf-8")
         reg = sb.load_registry()
+        _arity = int(getattr(getattr(fn, "__code__", None), "co_argcount", 7) or 7)
         reg[name] = {
             "file": name + ".py", "params": entry.get("params") or [],
-            "sig_args": 7, "market_state": entry.get("market_state", ""),
+            "sig_args": 8 if _arity >= 8 else 7, "market_state": entry.get("market_state", ""),
+            "family": str(entry.get("family") or ""),
             "invalidation": entry.get("invalidation", ""),
             "rationale": str(entry.get("idea") or "")[:200],
             "at": now_iso(), "cycle": int(entry.get("cycle") or 0),
@@ -312,15 +368,14 @@ def apply_ceo_procurement(result: Dict[str, Any], cycle: int) -> Dict[str, Any]:
 
 
 def refresh_selection_surface(names, tf: str = "15m",
-                              symbol: str = "BTCUSDT") -> Dict[str, Any]:
+                              symbol: str = "BTCUSDT",
+                              tfs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     """把新入池因子送进 **factor_eval 选择面**（`evolution/factor_eval.json`）。
 
-    为什么必须做：`strategy._candidate_factor_pool()` 在 `active_factors` 非空时
-    **只认这份清单**，注册表只是空选面时的兜底 ⇒ 新因子只写 registry 不进选择面
-    = 永远不会被选到（instrument_registry 已把 `factor_eval` 登记为"孤儿模块"）。
-
-    只评估**新入池的这几个**（全量 846 个约 9.3 分钟，不能进主链路），
-    过 IC 门限的并入 active，按 |IC| 排序、按 `ACTIVE_MAX_FACTORS` 截断。
+    支持多周期评估（默认 `("1h", "4h", "15m")`，当只有单一周期有行情时自动退回 `[tf]`），
+    严格通过 `factor_eval.evaluate_registry_factors` 在搜索切分 `[0..0.85N]` 上评估，
+    按因子挑选 `|IC|` 最高的周期 `best_tf`，并强制按指标族上限 `ACTIVE_MAX_PER_FAMILY`
+    截断到 `ACTIVE_MAX_FACTORS`（48）。
     """
     names = [str(n) for n in (names or []) if n]
     if not names:
@@ -331,65 +386,194 @@ def refresh_selection_surface(names, tf: str = "15m",
     except Exception as e:  # noqa: BLE001
         log.warning("选择面刷新不可用: %s", e)
         return {"evaluated": 0, "added": 0, "error": str(e)[:80]}
+
+    if tfs is not None:
+        tf_candidates = list(dict.fromkeys([str(x).strip() for x in tfs if str(x).strip()]))
+        if not tf_candidates:
+            tf_candidates = [tf]
+    else:
+        tf_candidates = list(DEFAULT_SURFACE_TFS)
+        if tf and tf not in tf_candidates:
+            tf_candidates.append(tf)
+
+    bars_by_tf: Dict[str, List[Dict[str, Any]]] = {}
+    had_bar_error = False
+    for cand_tf in tf_candidates:
+        try:
+            rows, _note = data.get_bars(symbol, cand_tf, window=config.window_rows(cand_tf))
+            if rows:
+                bars_by_tf[cand_tf] = rows
+        except Exception as e:  # noqa: BLE001
+            had_bar_error = True
+            log.warning("选择面刷新取数失败(%s %s): %s", symbol, cand_tf, e)
+    if not bars_by_tf:
+        return {"evaluated": 0, "added": 0, "error": "bars" if had_bar_error else "no_bars"}
+
+    best_by_base: Dict[str, tuple] = {}
+    eval_total = 0
+    for cand_tf, rows in bars_by_tf.items():
+        try:
+            evals = fe.evaluate_registry_factors(rows, tf=cand_tf, factors=names)
+        except TypeError:
+            evals = fe.evaluate_registry_factors(rows, tf=cand_tf, factors=names)
+        except Exception as e:  # noqa: BLE001
+            log.warning("选择面评估失败(%s): %s", cand_tf, e)
+            continue
+        for e in (evals or []):
+            if not isinstance(e, dict):
+                continue
+            fid = str(e.get("factor") or "")
+            base = fid.rsplit("@", 1)[0]
+            if not base:
+                continue
+            e_tf = str(e.get("tf") or cand_tf)
+            rank_key = (
+                1 if e.get("ok") else 0,
+                abs(float(e.get("ic") or 0.0)),
+                1 if e_tf == tf else 0,
+            )
+            prev = best_by_base.get(base)
+            if prev is None or rank_key > prev[0]:
+                enriched = dict(e)
+                enriched["tf"] = e_tf
+                enriched["best_tf"] = e_tf
+                best_by_base[base] = (rank_key, enriched)
+        eval_total += len(evals or [])
+
+    best_evals = [pair[1] for pair in best_by_base.values()]
+    ic_thr = float(getattr(fe, "ACTIVE_IC_THRESHOLD", 0.005))
+    ok = [e for e in best_evals if e.get("ok") and abs(float(e.get("ic") or 0.0)) >= ic_thr]
+    # 未过 IC 门限（含评估失败）的才算"弱"；过线但被 max_active/族上限挤掉的**不算**，
+    # 否则它们会被永久记进 skipped_weak、再也不重评。
+    _ok_bases = {str(e.get("factor") or "").rsplit("@", 1)[0] for e in ok}
+    weak = [
+        str(e.get("factor") or "")
+        for e in best_evals
+        if str(e.get("factor") or "").rsplit("@", 1)[0] not in _ok_bases
+    ]
+
+    reg: Dict[str, Any] = {}
     try:
-        rows, _note = data.get_bars(symbol, tf, window=config.window_rows(tf))
-    except Exception as e:  # noqa: BLE001
-        log.warning("选择面刷新取数失败: %s", e)
-        return {"evaluated": 0, "added": 0, "error": "bars"}
-    if not rows:
-        return {"evaluated": 0, "added": 0, "error": "no_bars"}
-    evals = fe.evaluate_registry_factors(rows, tf=tf, factors=names)
-    ic_thr = float(getattr(fe, "ACTIVE_IC_THRESHOLD", 0.02))
-    ok = [e for e in evals if e.get("ok") and abs(float(e.get("ic") or 0.0)) >= ic_thr]
-    # 未过 IC 门限（含评估失败）的才算"弱"；过线但被 max_active 挤掉的**不算**，
-    # 否则它们会被永久记进 skipped_weak、再也不重评（2026-11-07 实测 3/8 被误记）。
-    _ok_names = {str(e.get("factor")) for e in ok}
-    weak = [str(e.get("factor")) for e in evals if str(e.get("factor")) not in _ok_names]
+        import signal_sandbox as sb
+        loaded = sb.load_registry()
+        if isinstance(loaded, dict):
+            reg = loaded
+    except Exception:  # noqa: BLE001
+        reg = {}
+
+    def _fam_of(item: Any) -> str:
+        if hasattr(fe, "infer_factor_family"):
+            return fe.infer_factor_family(item, registry=reg)
+        fid_s = str(item.get("factor") or item.get("name") or "") if isinstance(item, dict) else str(item or "")
+        base_s = fid_s.split("@", 1)[0].lower()
+        return re.sub(r"_v\d+.*$", "", base_s).split("_", 1)[0] or "unknown"
+
     path = D_EVOLUTION / "factor_eval.json"
     try:
         report = read_json(path, {})
         if not isinstance(report, dict):
             report = {}
-        active = [x for x in (report.get("active_factors") or []) if isinstance(x, dict)]
-        have = {str(x.get("factor")) for x in active}
-        added = 0
-        for e in ok:
-            key = str(e.get("factor"))
-            if key in have:
+        raw_active = [x for x in (report.get("active_factors") or []) if isinstance(x, dict)]
+        by_base: Dict[str, Dict[str, Any]] = {}
+        prev_fids = set()
+        for item in raw_active:
+            fid = str(item.get("factor") or item.get("name") or "")
+            base = fid.rsplit("@", 1)[0]
+            if not base:
                 continue
-            active.append({k: e.get(k) for k in
-                           ("factor", "ic", "ir", "ic_chunks", "turnover",
-                            "win_rate", "spread", "active_rate", "n_bars")})
-            have.add(key)
-            added += 1
-        active.sort(key=lambda x: -abs(float(x.get("ic") or 0.0)))
-        active = active[:int(getattr(fe, "ACTIVE_MAX_FACTORS", 25))]
-        # added 以**最终落在名单里**为准：过线但被 cap 挤掉的不能算新增。
-        _final = {str(x.get("factor")) for x in active}
-        added = sum(1 for e in ok if str(e.get("factor")) in _final)
-        report.update({"active_factors": active,
-                       "active_factor_count": len(active),
-                       "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                       "refreshed_by": "learn.forge"})
+            prev_fids.add(fid)
+            entry_copy = dict(item)
+            if not entry_copy.get("family"):
+                entry_copy["family"] = _fam_of(entry_copy)
+            prev = by_base.get(base)
+            if prev is None or abs(float(entry_copy.get("ic") or 0.0)) > abs(float(prev.get("ic") or 0.0)):
+                by_base[base] = entry_copy
+
+        for e in ok:
+            fid = str(e.get("factor") or "")
+            base = fid.rsplit("@", 1)[0]
+            if not base:
+                continue
+            cand_entry = {
+                k: e.get(k)
+                for k in (
+                    "factor", "tf", "best_tf", "ic", "ir", "ic_chunks",
+                    "turnover", "win_rate", "spread", "active_rate", "n_bars",
+                )
+            }
+            cand_entry["name"] = fid
+            cand_entry["family"] = e.get("family") or _fam_of(cand_entry)
+            prev = by_base.get(base)
+            if prev is None or abs(float(cand_entry.get("ic") or 0.0)) > abs(float(prev.get("ic") or 0.0)):
+                by_base[base] = cand_entry
+
+        max_active = int(getattr(fe, "ACTIVE_MAX_FACTORS", 48))
+        max_per_fam = int(getattr(fe, "ACTIVE_MAX_PER_FAMILY", 6))
+        candidates = list(by_base.values())
+        if hasattr(fe, "cap_active_factors_diverse"):
+            active = fe.cap_active_factors_diverse(
+                candidates,
+                max_total=max_active,
+                max_per_family=max_per_fam,
+                family_fn=_fam_of,
+            )
+        else:
+            candidates.sort(key=lambda x: -abs(float(x.get("ic") or 0.0)))
+            active = candidates[:max_active]
+
+        _final_fids = {str(x.get("factor") or "") for x in active}
+        added = sum(
+            1 for e in ok
+            if str(e.get("factor") or "") in _final_fids
+            and str(e.get("factor") or "") not in prev_fids
+        )
+        report.update({
+            "active_factors": active,
+            "active_factor_count": len(active),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "refreshed_by": "learn.forge",
+        })
         write_json_atomic(path, report)
-        log.info("选择面刷新: 评估%d 新增%d 活跃%d", len(evals), added, len(active))
-        return {"evaluated": len(evals), "added": added, "active": len(active),
-                "weak": weak}
+        log.info("选择面刷新: 评估%d 新增%d 活跃%d (tfs=%s)", len(best_evals), added, len(active), list(bars_by_tf))
+        return {
+            "evaluated": len(best_evals) if best_evals else eval_total,
+            "added": added,
+            "active": len(active),
+            "weak": weak,
+            "tfs": list(bars_by_tf),
+        }
     except Exception as e:  # noqa: BLE001
         log.warning("选择面写回失败: %s", e)
-        return {"evaluated": len(evals), "added": 0, "error": str(e)[:80]}
+        return {"evaluated": len(best_evals), "added": 0, "error": str(e)[:80]}
 
 
 #: 被评估过但未达 IC 门限的因子（避免每轮重复评估；只保留最近 500 个）
 _SKIP_KEY = "skipped_weak"
 
 
-def digest_selection_surface(limit: int = 8) -> Dict[str, Any]:
+def _available_structural_factors() -> List[str]:
+    """Return built-in non-OHLCV structural factors currently loadable by factor_combo."""
+    avail: List[str] = []
+    try:
+        import factor_combo as fc
+        loader = getattr(fc, "_load_factor_function", None)
+        known = set(fc.known_factor_names()) if hasattr(fc, "known_factor_names") else set()
+        for name in BUILTIN_STRUCTURAL_FACTORS:
+            if name in known or (callable(loader) and loader(name) is not None):
+                avail.append(name)
+    except Exception as e:  # noqa: BLE001
+        log.warning("检查内置结构因子失败: %s", e)
+    return avail
+
+
+def digest_selection_surface(limit: int = 8,
+                             tfs: Optional[Sequence[str]] = None,
+                             include_structural: bool = False) -> Dict[str, Any]:
     """消化库存：把注册表里**还没进选择面**的因子分批评估，IC 达标的并入 active。
 
-    CEO 体检（2026-11-07）的结论是"库存 849、30 天新增 0、复用率 2.5% ⇒ 不缺但
-    **消化不足**"—— 所以即使不进货，也要持续把存量因子送进选择面。
-    每轮 learn 评估 `limit` 个（默认 8）；未达标的进 `skipped_weak` 不再重复。
+    CEO 体检的结论是"库存积压、复用率低 ⇒ 消化不足"—— 所以即使不进货，也要持续把存量因子
+    送进选择面。每轮 learn 评估 `limit` 个；未达标的进 `skipped_weak` 不再重复。
+    当 `include_structural=True` 时同时尝试评估可用的内置非 OHLCV 结构因子。
     """
     try:
         import signal_sandbox as sb
@@ -404,19 +588,217 @@ def digest_selection_surface(limit: int = 8) -> Dict[str, Any]:
               for x in (report.get("active_factors") or []) if isinstance(x, dict)}
     skipped = {str(x) for x in (report.get(_SKIP_KEY) or [])}
     todo = [n for n in sorted(reg) if n not in active and n not in skipped][:max(1, int(limit))]
-    if not todo:
-        return {"candidates": 0, "added": 0}
-    res = refresh_selection_surface(todo, tf="15m")
-    report = read_json(path, {}) or {}
-    # 只把**未过 IC 门限**的记进 skipped；过线但被 cap 挤掉的每轮仍会重评（它们很可能是候补）。
-    _weak = {str(x).split("@")[0] for x in (res.get("weak") or [])}
-    new_skip = [n for n in todo if n in _weak]
-    if new_skip:
-        report[_SKIP_KEY] = sorted(skipped | set(new_skip))[-500:]
-        write_json_atomic(path, report)
-    log.info("库存消化: 评估%d 新增%d 弱者%d", len(todo), res.get("added", 0), len(new_skip))
-    return {"candidates": len(todo), "added": res.get("added", 0),
-            "skipped": len(new_skip)}
+
+    structural_todo: List[str] = []
+    if include_structural:
+        todo_set = set(todo)
+        for sname in _available_structural_factors():
+            if sname not in active and sname not in todo_set:
+                structural_todo.append(sname)
+
+    if not todo and not structural_todo:
+        return {"candidates": 0, "added": 0, "skipped": 0}
+
+    total_added = 0
+    new_skip: List[str] = []
+    if todo:
+        res = refresh_selection_surface(todo, tf="15m", tfs=tfs)
+        total_added += int(res.get("added") or 0)
+        report = read_json(path, {}) or {}
+        # 只把**未过 IC 门限**的记进 skipped；过线但被 cap 挤掉的每轮仍会重评（它们很可能是候补）。
+        _weak = {str(x).split("@")[0] for x in (res.get("weak") or [])}
+        new_skip = [n for n in todo if n in _weak]
+        if new_skip:
+            report[_SKIP_KEY] = sorted(skipped | set(new_skip))[-500:]
+            write_json_atomic(path, report)
+
+    struct_added = 0
+    if structural_todo:
+        try:
+            s_res = refresh_selection_surface(structural_todo, tf="15m", tfs=tfs)
+            struct_added = int(s_res.get("added") or 0)
+            total_added += struct_added
+            if s_res.get("error"):
+                log.warning("结构因子选择面刷新受阻(%s): %s", structural_todo, s_res.get("error"))
+            elif s_res.get("weak"):
+                log.warning(
+                    "内置结构因子暂未入池（可能缺少 funding/跨资产回填数据或IC未达标，不记入永久跳过表）: %s",
+                    s_res.get("weak"),
+                )
+        except Exception as e:  # noqa: BLE001
+            log.warning("内置结构因子评估异常（已降级不阻塞 learn）: %s: %s", type(e).__name__, e)
+
+    log.info(
+        "库存消化: 评估%d(+结构%d) 新增%d 弱者%d",
+        len(todo), len(structural_todo), total_added, len(new_skip),
+    )
+    return {
+        "candidates": len(todo) + len(structural_todo),
+        "added": total_added,
+        "skipped": len(new_skip),
+        "structural_added": struct_added,
+    }
+
+
+def _parse_ts(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    try:
+        s = str(val).strip().replace("Z", "+00:00")
+        d = dt.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d.timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_research_briefs() -> List[Dict[str, Any]]:
+    raw = read_json(_research_briefs_path(), [])
+    if isinstance(raw, dict):
+        raw = raw.get("briefs") or []
+    if not isinstance(raw, list):
+        return []
+    return [x for x in raw if isinstance(x, dict) and x.get("topic")]
+
+
+def _drain_worker_hypotheses() -> List[str]:
+    wh_path = _worker_hypotheses_path()
+    raw = read_json(wh_path, None)
+    if not raw:
+        return []
+    items = raw.get("hypotheses") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        if isinstance(item, dict):
+            txt = str(item.get("hypothesis") or item.get("topic") or item.get("idea") or "").strip()
+        else:
+            txt = str(item or "").strip()
+        if txt and txt.lower() not in seen:
+            seen.add(txt.lower())
+            out.append(txt[:200])
+    try:
+        write_json_atomic(wh_path, [])
+    except OSError as e:
+        log.warning("清理 worker_hypotheses.json 失败: %s", e)
+    return out[:8]
+
+
+def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Rate-limited (6h) external non-OHLCV quant research via llm.chat_search.
+
+    Fail-visible: never writes fabricated briefs on error; returns explicit status.
+    """
+    existing = _load_research_briefs()
+    now_ts = time.time()
+    newest_ts: Optional[float] = None
+    for b in existing:
+        ts = _parse_ts(b.get("at") or b.get("ts"))
+        if ts is not None and (newest_ts is None or ts > newest_ts):
+            newest_ts = ts
+    if newest_ts is not None and 0 <= (now_ts - newest_ts) < RESEARCH_COOLDOWN_S:
+        return {
+            "status": "skipped_cooldown",
+            "added": 0,
+            "total": len(existing),
+            "age_s": int(now_ts - newest_ts),
+        }
+
+    worker_hyps = _drain_worker_hypotheses()
+    wh_block = ""
+    if worker_hyps:
+        wh_block = (
+            "\n\n【Worker 近期实盘/回测新假设（请一并评估与提炼）】\n"
+            + "\n".join(f"- {h}" for h in worker_hyps[:6])
+        )
+    recent_topics = [str(b.get("topic") or "") for b in existing[-6:]]
+    avoid_block = ""
+    if recent_topics:
+        avoid_block = "\n避免与已有简报重复：\n" + "\n".join(f"- {t}" for t in recent_topics)
+
+    prompt = (
+        "你是加密与跨资产永续合约量化研究检索专家（专注 Binance USDT-M 混合永续池：Crypto + TradFi 股票/ETF/大宗商品，15m/1h/4h）。\n"
+        "请聚焦**非传统纯 OHLCV 指标之外**的真实永续合约 Alpha 来源，给出 3~4 条结构化可检验研究简报：\n"
+        "1. 资金费率套利/拥挤度反转与费率动量（funding carry / crowding regimes / funding_momentum）\n"
+        "2. TradFi 美股/欧亚开盘跳空与日内时段漂移（session open-gap & intraday drift / session_open_drift）\n"
+        "3. 跨资产 BTC 领涨滞后传导（cross-asset BTC lead-lag / btc_lead_lag）\n"
+        "4. 波动率期限结构与清算瀑布微结构（volatility term-structure & liquidation cascades）\n"
+        + wh_block
+        + avoid_block
+        + "\n\n严格输出 JSON 对象：\n"
+        '{"briefs":[{"topic":"研究主题","hypothesis":"核心可检验假设与微观机制",'
+        '"data_needed":["funding","utc_hour","btc_ret"],"target_tfs":["15m","1h","4h"],'
+        '"exit_hint":"建议出场几何/持仓周期提示"}]}'
+    )
+    try:
+        raw = llm.chat_search([{"role": "user", "content": prompt}], max_tokens=1200, temperature=0.2)
+        parsed = raw if isinstance(raw, dict) else llm.extract_json(raw)
+        items = parsed.get("briefs") if isinstance(parsed, dict) else parsed
+        if isinstance(parsed, dict) and not items:
+            items = parsed.get("hypotheses") or parsed.get("topics") or []
+        if not isinstance(items, list):
+            raise ValueError("briefs payload is not a list")
+    except Exception as e:  # noqa: BLE001
+        log.warning("外部研究简报检索失败（不伪造假简报）: %s: %s", type(e).__name__, e)
+        return {
+            "status": "search_failed",
+            "added": 0,
+            "total": len(existing),
+            "error": f"{type(e).__name__}: {str(e)[:120]}",
+        }
+
+    src_tag = "worker_hypothesis+chat_search" if worker_hyps else "chat_search"
+    have_topics = {str(b.get("topic") or "").strip().lower() for b in existing}
+    new_briefs: List[Dict[str, Any]] = []
+    ts_str = now_iso()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        topic = str(item.get("topic") or "").strip()[:120]
+        hyp = str(item.get("hypothesis") or item.get("idea") or "").strip()[:300]
+        if not topic or not hyp:
+            continue
+        if topic.lower() in have_topics:
+            continue
+        have_topics.add(topic.lower())
+        data_needed = [str(x).strip()[:40] for x in (item.get("data_needed") or []) if str(x).strip()][:8]
+        target_tfs = [str(x).strip()[:10] for x in (item.get("target_tfs") or ["15m", "1h", "4h"]) if str(x).strip()][:4]
+        exit_hint = str(item.get("exit_hint") or "").strip()[:160]
+        new_briefs.append({
+            "topic": topic,
+            "hypothesis": hyp,
+            "data_needed": data_needed,
+            "target_tfs": target_tfs or ["15m", "1h", "4h"],
+            "exit_hint": exit_hint,
+            "at": ts_str,
+            "source": src_tag,
+        })
+
+    if not new_briefs:
+        log.warning("外部研究简报未解析出有效新条目（保持现有 %d 条，不伪造）", len(existing))
+        return {
+            "status": "search_failed",
+            "added": 0,
+            "total": len(existing),
+            "error": "no_valid_briefs",
+        }
+
+    merged = (existing + new_briefs)[-RESEARCH_BRIEFS_MAX:]
+    bpath = _research_briefs_path()
+    bpath.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(bpath, merged)
+    log.info("外部研究简报更新: 新增 %d 条, 留存 %d 条 (source=%s)", len(new_briefs), len(merged), src_tag)
+    return {
+        "status": "ok",
+        "added": len(new_briefs),
+        "total": len(merged),
+        "drained_worker_hypotheses": len(worker_hyps),
+    }
 
 
 def _pick_topic(state: Dict[str, Any]) -> str:
@@ -424,15 +806,17 @@ def _pick_topic(state: Dict[str, Any]) -> str:
 
     D-130f：带**近期主题去重**——返回 "" 表示"本轮没有新方向可挖"，调用方应跳过，
     而不是把同一主题再挖一遍（实测同一主题族 4 小时内被挖 5 次、合计 754s）。
+    D-143：若 CEO 采购单明确 `need=False`（或 idle/unanswered/want<=0），立即返回 ""。
     """
     fallback = FACTOR_TOPICS[(state.get("cycle", 1) - 1) % len(FACTOR_TOPICS)]
     recent = _recent_topics()
-    # 采购单优先（业务线，**CEO 的判定**）：只有 CEO 明确 need=True 才挖。
-    try:
-        _proc = read_json(PROCUREMENT_FILE, {})
-    except Exception:  # noqa: BLE001
-        _proc = {}
-    if (isinstance(_proc, dict) and _proc.get("source") == "ceo_review"
+    # 采购单优先（业务线，**CEO 的判定**）：CEO 明确 need=False 时严禁继续挖卡。
+    _proc = _read_procurement()
+    if _ceo_procurement_forbids_forging(_proc):
+        log.info("CEO 采购单禁止进货(status=%s, need=%s, want=%s)，_pick_topic 返回空",
+                 _proc.get("status"), _proc.get("need"), _proc.get("want"))
+        return ""
+    if (_proc.get("source") == "ceo_review"
             and _proc.get("status") == "pending" and _proc.get("need")):
         _want = int(_proc.get("want") or 0)
         _fams = "、".join(str(x) for x in (_proc.get("families") or []))[:60]
@@ -588,6 +972,34 @@ def enqueue_cards(entries, cycle, limit=3, cap=40):
 
 
 def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
+    proc = _read_procurement()
+    if _ceo_procurement_forbids_forging(proc):
+        # D-143 Rehab Maintenance Mode: CEO need=False 时严禁调 8k token 锻造 LLM，
+        # 改为跨 1h/4h/15m 消化存量选择面 + 限频刷新外部研究简报。
+        digested = digest_selection_surface(
+            limit=24, tfs=DEFAULT_SURFACE_TFS, include_structural=True
+        )
+        briefs_res = refresh_research_briefs(state)
+        return {
+            "node": "learn",
+            "next": "knowledge",
+            "digest": (
+                f"维护模式(CEO采购单={proc.get('status') or 'idle'}): "
+                f"消化存量因子{digested.get('candidates', 0)}个"
+                f"(选择面新增{digested.get('added', 0)}/弱者{digested.get('skipped', 0)})，"
+                f"研究简报={briefs_res.get('status')}({briefs_res.get('added', 0)}条)"
+            ),
+            "added": [],
+            "into_pool": [],
+            "forge_failed": [],
+            "queued": 0,
+            "source": "maintenance",
+            "digested": digested,
+            "research_briefs": briefs_res,
+            "params_repaired": 0,
+            "params_dropped": 0,
+        }
+
     topic = _pick_topic(state)
     if not topic:
         # D-130f：没有新方向就不挖——重复挖掘既烧生成预算又只产出被名字去重丢掉的卡片。
@@ -600,28 +1012,43 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
             "params_repaired": 0,
             "params_dropped": 0,
         }
+
+    briefs_block = ""
+    _briefs = _load_research_briefs()
+    if _briefs:
+        briefs_block = (
+            "\n\n【最新外部研究简报与结构性假设（优先据此设计非同质化因子）】\n"
+            + "\n".join(
+                f"- {b.get('topic')}: {b.get('hypothesis')} "
+                f"(数据={b.get('data_needed')}, 周期={b.get('target_tfs')})"
+                for b in _briefs[-4:]
+            )
+        )
+
     prompt = (
         f"你是量化因子中台研究员。当前研究主题：{topic}。\n"
-        "方法论立场：构建适配 **Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品，5m/15m/1h/4h）** 的高质量量化因子卡片 (FactorCard)，兼顾 24/7 加密订单流/波动率相变与 TradFi 开盘跳空/日内持续性特征。\n"
-        "每个因子必须具备清晰的数学/逻辑公式、明确的市场状态依赖 (market_state)、失效条件 (invalidation) 与先验方向。\n\n"
+        "方法论立场：构建适配 **Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品，15m/1h/4h）** 的高质量量化因子卡片 (FactorCard)，兼顾 24/7 加密订单流/资金费率拥挤/跨资产传导与 TradFi 开盘跳空/日内持续性特征。\n"
+        "严格禁止复刻/微调换皮 `OFI_CVD`、`ATRTrend`、`Squeeze` 等既有 OHLCV 克隆模板；必须追求与既有动量/挤压/CVD 家族低相关的新结构维度。\n"
+        "每个因子必须具备清晰的数学/逻辑公式、明确的市场状态依赖 (market_state)、失效条件 (invalidation) 与先验方向。"
+        f"{briefs_block}\n\n"
         "给出 3~4 个具体可实现为纯函数的因子卡片资产，每个条目包含：\n"
-        "- name: 简短名称 (英文/拼音标识，如 Alpha101_006_v1)\n"
-        "- family: 因子家族 (如 价量动量 / 订单流微观结构 / 波动率状态 / 均值反转)\n"
+        "- name: 简短名称 (英文/拼音标识，如 FundingCarry_ZScore_v1)\n"
+        "- family: 因子家族 (如 资金费率拥挤 / 跨资产传导 / 时段跳空 / 波动率期限结构 / 订单流微观结构)\n"
         "- formula: 数学或算子表达式 (如 ts_rank(close - ts_delay(close, 5), 10) / ts_std(close, 10))\n"
         "- idea: 原理与经济学生效逻辑\n"
         "- market_state: 适用市场状态 (trend_up, trend_down, vol_expand, vol_squeeze 中的一个或多个)\n"
         "- invalidation: 失效条件与对抗场景\n"
         "- factor_type: continuous | discrete | hybrid\n"
         "- direction_prior: 1 (正向) | -1 (反向) | 0 (双向)\n"
-        "- data_dependency: 所需字段列表 (如 [\"closes\", \"highs\", \"lows\", \"volumes\", \"taker_delta\", \"cvd_norm\"])\n"
-        "- suitable_timeframes: 适用周期列表 ([\"5m\", \"15m\", \"1h\"])\n"
+        "- data_dependency: 所需字段列表 (如 [\"closes\", \"highs\", \"lows\", \"volumes\", \"taker_delta\", \"cvd_norm\", \"funding\", \"utc_hour\", \"btc_ret\"])\n"
+        "- suitable_timeframes: 适用周期列表 ([\"15m\", \"1h\", \"4h\"])\n"
         "- params: 参数列表，**必须是 JSON 数组**，元素为对象 "
         "[{\"name\":\"L\",\"default\":32,\"low\":8,\"high\":96,\"is_int\":true}]；"
         "无参数写 []（不要写成单个对象）\n"
-        # 2026-11-07：进货入池要求——直接给可执行代码，由沙箱三道闸校验后入池。
-        # 只要公式、不给代码，卡片就只能躺在库里（实测 2267 张仅 12 个被实现）。
         "- code: **可直接执行的完整 Python 代码**（字符串，换行用 \\n），只含一个函数：\n"
-        "  `def signal(closes,highs,lows,volumes,taker_delta,cvd_norm,p):`\n"
+        "  `def signal(closes,highs,lows,volumes,taker_delta,cvd_norm,p,aux=None):`\n"
+        "  · `aux=None` 为可选第 8 参数（需兼容 7 参调用）：若传入 `aux`（dict），可安全读取 "
+        "`aux.get(\"funding\")`、`aux.get(\"utc_hour\")`、`aux.get(\"btc_ret\")`（缺失或 None 时安全降级）；\n"
         "  · 纯函数：禁止 import、IO、网络、随机、时间；只能读 p 里的参数；\n"
         "  · **禁止未来数据**：循环到 i 时只能访问 <=i 的元素（不能用 i+1 或整体统计）；\n"
         "  · 返回与 len(closes) 等长的 list，元素只能是 -1 / 0 / 1；\n"
@@ -669,7 +1096,7 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
             "formula": str(c.get("formula") or c.get("idea", "")),
             "signal_ref": c.get("signal_ref"),
             "data_dependency": c.get("data_dependency", ["closes", "highs", "lows", "volumes"]),
-            "suitable_timeframes": c.get("suitable_timeframes", ["5m", "15m", "1h"]),
+            "suitable_timeframes": c.get("suitable_timeframes", ["15m", "1h", "4h"]),
             "status": "candidate",
             "direction_prior": int(c.get("direction_prior", 1)),
             "eval_profile": {
@@ -711,14 +1138,12 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
 
     # D-130h：把本轮新增卡片交给 self_improve 去实现（否则卡片写完没人消费）。
     queued = enqueue_cards(new_entries, state.get("cycle", 1))
-    # 进货闭环：新因子必须进选择面，否则注册了也不会被选中。
+    # 进货闭环：新因子必须进选择面，且始终同时消化存量因子（不饿死库存消化）。
     _sel = {"added": 0}
     if into_pool:
-        _sel = refresh_selection_surface(into_pool, tf="15m")
-    else:
-        # 不进货时也要"消化库存"：分批把存量因子送进选择面（CEO 体检的结论：
-        # 库存 849 但复用率 2.5% ⇒ 不缺、消化不足）。
-        _sel = digest_selection_surface(limit=8)
+        _sel = refresh_selection_surface(into_pool, tf="15m", tfs=DEFAULT_SURFACE_TFS)
+    _dig = digest_selection_surface(limit=8, tfs=DEFAULT_SURFACE_TFS, include_structural=True)
+    _total_sel_added = int(_sel.get("added", 0) or 0) + int(_dig.get("added", 0) or 0)
     state["knowledge_count"] = len(existing)
     # D-098 铁律 10：params 被修正/丢弃**必须出现在 digest 里**，不许静默改数据。
     params_note = ""
@@ -731,7 +1156,7 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         "next": "knowledge",
         "digest": (f"主题[{topic}] 沉淀{len(added)}个因子资产卡片({source})，跳过{skipped}个，"
                    f"进货入池{len(into_pool)}张/失败{len(forge_failed)}张，"
-                   f"选择面新增{_sel.get('added', 0)}个，"
+                   f"选择面新增{_total_sel_added}个，"
                    f"入实现队列{queued}张，因子知识库累计{state['knowledge_count']}条"
                    f"{params_note}: {', '.join((into_pool or added)[:5])}"),
         "added": added,
@@ -739,6 +1164,7 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         "forge_failed": forge_failed,
         "queued": queued,
         "source": source,
+        "digested": _dig,
         "params_repaired": params_repaired,
         "params_dropped": params_dropped,
     }

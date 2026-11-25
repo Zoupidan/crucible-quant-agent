@@ -45,6 +45,7 @@ class TestD142MultiTFSearchSpace(unittest.TestCase):
         })
         strategy._EPOCH_CACHE.clear()
         strategy._STRATEGY_EPOCH_CACHE.clear()
+        factor_combo.invalidate_known_cache()
 
     @staticmethod
     def _fake_factors():

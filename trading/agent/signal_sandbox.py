@@ -14,6 +14,8 @@ def signal(closes, highs, lows, volumes, taker_delta, cvd_norm, p) 七参追加
 下游（出场/滑点/锁定集/养蛊漏斗）对信号一视同仁，零改动。
 """
 import ast
+import bisect
+import inspect
 import json
 import math
 import os
@@ -45,7 +47,7 @@ PERF_BUDGET_S_PER_100K = 3.0   # 置换检验会调信号 ~200 次，超此预�
 # `closes[i+1]` 只在 `if curr_ratio > climax_mult` 嵌套内层求值，截尾后最后一根 bar
 # 未触发该前置条件时 i+1 永不求值 → 截尾段与全量段完全一致 → 门误判 1.0 放行。
 # 因此必须在语法树层做确定性硬拦截，不依赖行情是否恰好触发。
-_INPUT_ARRAYS = frozenset(("closes", "highs", "lows", "volumes", "taker_delta", "cvd_norm"))
+_INPUT_ARRAYS = frozenset(("closes", "highs", "lows", "volumes", "taker_delta", "cvd_norm", "aux"))
 _OUTPUT_ARRAYS = frozenset(("out",))
 
 
@@ -170,87 +172,151 @@ def _slice_is_future(node, loop_vars, offsets):
     return False
 
 
+def _is_aux_expr(node, aux_aliases):
+    """Return True if AST node evaluates to the `aux` dict (or an alias of it)."""
+    if isinstance(node, ast.Name):
+        return node.id in aux_aliases
+    if isinstance(node, ast.BoolOp):
+        return any(_is_aux_expr(v, aux_aliases) for v in node.values)
+    if isinstance(node, ast.IfExp):
+        return _is_aux_expr(node.body, aux_aliases) or _is_aux_expr(node.orelse, aux_aliases)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        return any(_is_aux_expr(a, aux_aliases) for a in node.args)
+    return False
+
+
+def _is_aux_series_expr(node, aux_aliases, array_aliases, loop_vars=None, offsets=None):
+    """Return True if AST node evaluates to a time-series extracted from `aux`."""
+    if isinstance(node, ast.Subscript):
+        if _is_aux_expr(node.value, aux_aliases) and not isinstance(node.slice, ast.Slice):
+            return True
+        if isinstance(node.slice, ast.Slice) and loop_vars is not None and offsets is not None:
+            if _slice_is_future(node.slice, loop_vars, offsets):
+                if (isinstance(node.value, ast.Name) and node.value.id in array_aliases) \
+                        or _is_aux_series_expr(node.value, aux_aliases, array_aliases, loop_vars, offsets):
+                    return True
+        return False
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr == "get" and _is_aux_expr(node.func.value, aux_aliases):
+            return True
+        if node.func.attr == "copy" and not node.args and not node.keywords:
+            if (isinstance(node.func.value, ast.Name) and node.func.value.id in array_aliases) \
+                    or _is_aux_series_expr(node.func.value, aux_aliases, array_aliases, loop_vars, offsets):
+                return True
+        return False
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id in ("list", "tuple") and len(node.args) == 1:
+        arg0 = node.args[0]
+        return (isinstance(arg0, ast.Name) and arg0.id in array_aliases) \
+            or _is_aux_series_expr(arg0, aux_aliases, array_aliases, loop_vars, offsets)
+    if isinstance(node, ast.BoolOp):
+        return any(
+            (isinstance(v, ast.Name) and v.id in array_aliases)
+            or _is_aux_series_expr(v, aux_aliases, array_aliases, loop_vars, offsets)
+            for v in node.values
+        )
+    if isinstance(node, ast.IfExp):
+        for br in (node.body, node.orelse):
+            if (isinstance(br, ast.Name) and br.id in array_aliases) \
+                    or _is_aux_series_expr(br, aux_aliases, array_aliases, loop_vars, offsets):
+                return True
+    return False
+
+
 def future_index_violations(tree):
-    """前视索引违规清单（污点分析版，2026-09-11 重写）。
+    """前视索引违规清单（污点分析版，2026-09-11 重写；D-143 扩展 aux 字典与派生序列）。
 
     修复原实现的四个实测逃逸缺口：
       ① 循环变量被硬编码为 `i` → 现在接受任意循环变量（`for j in ...: closes[j+1]`）；
       ② 偏移洗白 `nxt = i + 1; closes[nxt]` → 现在做污点传播（迭代到不动点）；
-      ③ 数组改名 `x = closes; x[i+1]`       → 现在跟踪输入数组别名；
+      ③ 数组改名 `x = closes; x[i+1]`       → 现在跟踪输入数组别名（含 aux 及其派生序列）；
       ④ 开放切片 `max(closes[i:])`          → 现在校验切片上界，缺省上界视为未来。
 
-    只针对引擎注入的输入数组与其别名、以及输出数组 out。局部前缀和累加器
+    只针对引擎注入的输入数组与其别名、aux 派生序列、以及输出数组 out。局部前缀和累加器
     （`pv[i+1] = pv[i] + v[i]`：写目标不在拦截集合内、读下标偏移为 0）不受影响。
     """
     loop_vars = _loop_vars(tree)
-    # 输入数组别名传播
+    # 输入数组与 aux 别名传播
+    aux_aliases = {"aux"}
     aliases = set(_INPUT_ARRAYS) | set(_OUTPUT_ARRAYS)
-    # 2026-09-13：offsets 提前计算——拷贝别名的"有界窗口"判定需要它
-    # （_taint_map 只依赖 loop_vars，与别名传播无相互依赖，重排安全）
     offsets = _taint_map(tree, loop_vars, aliases)
     changed = True
     while changed:
         changed = False
         for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_aux_expr(node.value, aux_aliases):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        if t.id not in aux_aliases:
+                            aux_aliases.add(t.id)
+                            changed = True
+                        if t.id not in aliases:
+                            aliases.add(t.id)
+                            changed = True
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) \
                     and node.value.id in aliases:
                 for t in node.targets:
                     if isinstance(t, ast.Name) and t.id not in aliases:
                         aliases.add(t.id)
                         changed = True
-            # 元组解包别名：a, b = closes, highs
+            # 元组解包别名：a, b = closes, highs 或 a, b = aux["funding"], aux.get("btc_ret")
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Tuple):
-                names = [e.id for e in node.value.elts if isinstance(e, ast.Name)]
-                if any(n in aliases for n in names):
+                has_tainted = any(
+                    (isinstance(e, ast.Name) and e.id in aliases)
+                    or _is_aux_series_expr(e, aux_aliases, aliases, loop_vars, offsets)
+                    for e in node.value.elts
+                )
+                if has_tainted:
                     for t in node.targets:
                         if isinstance(t, ast.Tuple):
                             for el in t.elts:
                                 if isinstance(el, ast.Name) and el.id not in aliases:
                                     aliases.add(el.id)
                                     changed = True
-            # 2026-09-13 审计 P1-7 补盲：拷贝别名 x = list(closes) / closes.copy() / closes[:]
-            # （拷贝只复制索引空间，x[i+1] 仍是未来读取）
-            # ⚠️ 边界（同日实测教训）：taker_delta[i-n:i] 这类**有界因果窗口拷贝**
-            # 不是别名——其切片上界受循环变量约束，x[h:] 只读窗口内过去数据；
-            # 仅当拷贝切片本身"无上界或指向未来"（与原数组同危险）时才记别名。
+            # 拷贝/派生别名：x = list(closes) / closes.copy() / closes[:] / f = aux["funding"] / b = aux.get("btc_ret")
             if isinstance(node, ast.Assign) and len(node.targets) == 1 \
                     and isinstance(node.targets[0], ast.Name) \
                     and node.targets[0].id not in aliases:
                 v = node.value
-                src = None
-                if isinstance(v, ast.Call) and isinstance(v.func, ast.Name) \
+                tainted = False
+                if _is_aux_series_expr(v, aux_aliases, aliases, loop_vars, offsets):
+                    tainted = True
+                elif isinstance(v, ast.Call) and isinstance(v.func, ast.Name) \
                         and v.func.id in ("list", "tuple") and len(v.args) == 1 \
                         and isinstance(v.args[0], ast.Name) and v.args[0].id in aliases:
-                    src = v.args[0].id
+                    tainted = True
                 elif isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) \
                         and v.func.attr == "copy" and isinstance(v.func.value, ast.Name) \
                         and v.func.value.id in aliases and not v.args and not v.keywords:
-                    src = v.func.value.id
+                    tainted = True
                 elif isinstance(v, ast.Subscript) and isinstance(v.value, ast.Name) \
                         and v.value.id in aliases:
                     sl = v.slice
                     if not isinstance(sl, ast.Slice):
                         pass  # 单下标标量拷贝 x = closes[k]：非数组别名
                     elif _slice_is_future(sl, loop_vars, offsets):
-                        src = v.value.id  # 无上界/未来上界拷贝 ⇒ 与原数组同危险
-                    # 有界因果窗口（上界=循环变量等）⇒ 任何切片只读过去，不入别名
-                if src:
+                        tainted = True  # 无上界/未来上界拷贝 ⇒ 与原数组同危险
+                if tainted:
                     aliases.add(node.targets[0].id)
                     changed = True
 
     bad = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+        if not isinstance(node, ast.Subscript):
             continue
-        base = node.value.id
-        if base not in aliases:
+        base_label = None
+        if isinstance(node.value, ast.Name) and node.value.id in aliases:
+            base_label = node.value.id
+        elif _is_aux_series_expr(node.value, aux_aliases, aliases, loop_vars, offsets):
+            base_label = ast.unparse(node.value)
+        if base_label is None:
             continue
         sl = node.slice
         if isinstance(sl, ast.Slice):
             if _slice_is_future(sl, loop_vars, offsets):
-                bad.append(f"{base}[{ast.unparse(sl)}]")
+                bad.append(f"{base_label}[{ast.unparse(sl)}]")
         elif _is_future_expr(sl, loop_vars, offsets):
-            bad.append(f"{base}[{ast.unparse(sl)}]")
+            bad.append(f"{base_label}[{ast.unparse(sl)}]")
     return sorted(set(bad))
 
 
@@ -375,6 +441,133 @@ def _arity(fn):
     return fn.__code__.co_argcount + len(fn.__defaults__ or ())
 
 
+def _pos_arity(fn):
+    """Count positional parameters without double-counting parameters with defaults."""
+    try:
+        sig = inspect.signature(fn)
+        pos = sum(
+            1 for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
+            return max(pos, 8)
+        return pos
+    except (TypeError, ValueError):
+        return getattr(getattr(fn, "__code__", None), "co_argcount", 5)
+
+
+def _accepts_aux(fn):
+    """Return True if signal function accepts an 8th `aux` parameter."""
+    try:
+        sig = inspect.signature(fn)
+        if "aux" in sig.parameters:
+            return True
+        if any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+               for p in sig.parameters.values()):
+            return True
+        return _pos_arity(fn) >= 8
+    except (TypeError, ValueError):
+        return getattr(getattr(fn, "__code__", None), "co_argcount", 0) >= 8
+
+
+def _synthetic_aux(n, seed=20261125):
+    """Deterministic strictly causal synthetic `aux` arrays for sandbox gates."""
+    rng = _LCG(seed)
+    funding = []
+    utc_hour = []
+    btc_ret = []
+    rate = 0.0001
+    for i in range(n):
+        if i % 8 == 0:
+            rate = max(-0.003, min(0.003, rate * 0.7 + (rng() - 0.5) * 0.0012))
+        funding.append(round(rate, 8))
+        utc_hour.append(float(i % 24))
+        btc_ret.append(round((rng() - 0.5) * 0.02, 8) if i > 0 else 0.0)
+    return {"funding": funding, "utc_hour": utc_hour, "btc_ret": btc_ret}
+
+
+def build_aux_arrays(rows, symbol=None, tf=None, _btc_rows=None):
+    """Build strictly causal auxiliary series aligned 1:1 to `rows`.
+
+    Returns {"funding": [...], "utc_hour": [...], "btc_ret": [...]}.
+    Inside `aux`, missing external funding/BTC data gracefully falls back to 0.0
+    (zero-network; strictly causal <= bar_ts alignment).
+    """
+    n = len(rows or ())
+    if not n:
+        return {"funding": [], "utc_hour": [], "btc_ret": []}
+
+    sym = str(symbol or "").strip().upper()
+    utc_hour = [0.0] * n
+    funding = [0.0] * n
+    btc_ret = [0.0] * n
+
+    try:
+        import factor_combo as fc
+    except Exception:  # noqa: BLE001
+        return {"funding": funding, "utc_hour": utc_hour, "btc_ret": btc_ret}
+
+    epochs = [None] * n
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict):
+            continue
+        ts_val = r.get("ts")
+        h = fc._utc_hour_of(ts_val)
+        if h is not None:
+            utc_hour[i] = float(h)
+        epochs[i] = fc._epoch_of(ts_val)
+
+    # 1. Causal funding rate (8h lagged if loaded from funding CSV, or pre-aligned row column)
+    f_series = fc._load_funding_series(sym) if sym else []
+    if f_series:
+        fts = [t for t, _ in f_series]
+        frates = [v for _, v in f_series]
+        span = fc._FUNDING_PERIOD_S
+        for i in range(n):
+            t_i = epochs[i]
+            if t_i is None:
+                continue
+            j = bisect.bisect_right(fts, t_i - span) - 1
+            if j >= 0:
+                funding[i] = float(frates[j])
+    else:
+        for i, r in enumerate(rows):
+            if isinstance(r, dict) and r.get("funding_rate") not in (None, ""):
+                try:
+                    funding[i] = float(r["funding_rate"])
+                except (TypeError, ValueError):
+                    pass
+
+    # 2. Causal BTC 1-bar return aligned at btc_ts <= bar_ts
+    tf_str = str(tf or "").strip().lower()
+    valid_tfs = {name for name, _ in fc._TF_SECONDS}
+    use_tf = tf_str if tf_str in valid_tfs else fc._infer_tf_from_rows(rows, default="1h")
+    btc_series = fc._parse_btc_rows(_btc_rows) if _btc_rows is not None else fc._load_btc_series(use_tf)
+    if btc_series:
+        bts = [t for t, _ in btc_series]
+        bcl = [c for _, c in btc_series]
+        tf_sec = dict(fc._TF_SECONDS).get(use_tf, 3600)
+        max_stale_s = max(tf_sec * 4, 3600)
+        for i in range(n):
+            t_i = epochs[i]
+            if t_i is None:
+                continue
+            k = bisect.bisect_right(bts, t_i) - 1
+            if k >= 1 and bcl[k - 1] > 0 and (t_i - bts[k]) <= max_stale_s:
+                btc_ret[i] = bcl[k] / bcl[k - 1] - 1.0
+    elif sym == "BTCUSDT":
+        for i in range(1, n):
+            try:
+                c0 = float(rows[i - 1].get("close", 0.0))
+                c1 = float(rows[i].get("close", 0.0))
+                if c0 > 0:
+                    btc_ret[i] = c1 / c0 - 1.0
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+    return {"funding": funding, "utc_hour": utc_hour, "btc_ret": btc_ret}
+
+
 # ============================================================================
 # 运行时读取护栏（Runtime Read-Guard）—— 2026-09-11 新增，前视检测的第二层
 # ============================================================================
@@ -482,7 +675,7 @@ class _GuardedSeq:
 
 
 def runtime_guard_check(code, closes, highs, lows, volumes, taker_delta, cvd_norm,
-                        params=None):
+                        params=None, aux=None):
     """在读取护栏下试跑信号函数，返回 (ok: bool, detail: str)。
 
     合规信号返回 (True, "")；任何前视读取返回 (False, 具体位置与原因)。
@@ -516,6 +709,10 @@ def runtime_guard_check(code, closes, highs, lows, volumes, taker_delta, cvd_nor
     base.update(params or {})
     p = base
 
+    wants_aux = _accepts_aux(fn)
+    wants_flow = wants_aux or (_pos_arity(fn) >= 7)
+    aux_src = aux if (wants_aux and isinstance(aux, dict)) else (_synthetic_aux(n) if wants_aux else None)
+
     # 多段前缀试跑：越短越早触发边界，也越能分离"提前 return"与真实泄漏
     lengths = [n, int(n * 0.9), int(n * 0.7), int(n * 0.5), int(n * 0.3), min(200, n)]
     for L in lengths:
@@ -530,7 +727,13 @@ def runtime_guard_check(code, closes, highs, lows, volumes, taker_delta, cvd_nor
                 _GuardedSeq(taker_delta[:L], cursor, "taker_delta"),
                 _GuardedSeq(cvd_norm[:L], cursor, "cvd_norm"))
         try:
-            if _arity(fn) >= 7:
+            if wants_aux:
+                guarded_aux = {
+                    k: _GuardedSeq(v[:L], cursor, f"aux[{k}]")
+                    for k, v in aux_src.items()
+                }
+                fn(*args, dict(p), guarded_aux)
+            elif wants_flow:
                 fn(*args, dict(p))
             else:
                 fn(args[0], args[1], args[2], args[3], dict(p))
@@ -541,13 +744,48 @@ def runtime_guard_check(code, closes, highs, lows, volumes, taker_delta, cvd_nor
     return True, ""
 
 
-def _call(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None):
-    """按签名双约定调用：5 参经典 OHLCV；7 参追加 (taker_delta, cvd_norm) 量能流。"""
-    if _arity(fn) >= 7:
+def _call(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None, aux=None):
+    """按签名约定调用：5 参 OHLCV；7 参追加 (taker_delta, cvd_norm)；8 参追加 aux。"""
+    if _accepts_aux(fn):
+        if deltas is None or cvdns is None:
+            deltas, cvdns = _flow_series(closes, volumes)
+        if aux is None:
+            aux = _synthetic_aux(len(closes))
+        return fn(closes, highs, lows, volumes, deltas, cvdns, p, aux)
+    if _pos_arity(fn) >= 7:
         if deltas is None or cvdns is None:
             deltas, cvdns = _flow_series(closes, volumes)
         return fn(closes, highs, lows, volumes, deltas, cvdns, p)
     return fn(closes, highs, lows, volumes, p)
+
+
+def run_signal(fn_or_name, closes, highs, lows, volumes, p,
+               deltas=None, cvdns=None, aux=None, rows=None, symbol=None, tf=None):
+    """Invoke a sandbox signal (callable or registered template name) safely."""
+    fn = load_signal(fn_or_name) if isinstance(fn_or_name, str) else fn_or_name
+    if _accepts_aux(fn) and aux is None and rows is not None:
+        aux = build_aux_arrays(rows, symbol=symbol, tf=tf)
+    return _call(fn, closes, highs, lows, volumes, p, deltas=deltas, cvdns=cvdns, aux=aux)
+
+
+def evaluate_signal(fn_or_name, rows, p, symbol=None, tf=None):
+    """Evaluate a sandbox signal directly on OHLCV `rows`, wiring flow and causal `aux`."""
+    fn = load_signal(fn_or_name) if isinstance(fn_or_name, str) else fn_or_name
+    closes = [float(r["close"]) for r in rows]
+    highs = [float(r["high"]) for r in rows]
+    lows = [float(r["low"]) for r in rows]
+    volumes = [float(r.get("volume") or 0.0) for r in rows]
+    deltas = cvdns = None
+    if _pos_arity(fn) >= 7 or _accepts_aux(fn):
+        try:
+            import backtest_lib
+            deltas, cvdns = backtest_lib.cvd_features_cached(rows)
+        except Exception:  # noqa: BLE001
+            deltas, cvdns = None, None
+        if deltas is None or cvdns is None:
+            deltas, cvdns = _flow_series(closes, volumes)
+    aux = build_aux_arrays(rows, symbol=symbol, tf=tf) if _accepts_aux(fn) else None
+    return _call(fn, closes, highs, lows, volumes, p, deltas=deltas, cvdns=cvdns, aux=aux)
 
 
 def _probe_indices(closes, deltas, n, max_probes=12):
@@ -575,7 +813,7 @@ def _probe_indices(closes, deltas, n, max_probes=12):
     return sorted(idxs)
 
 
-def causality_check(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None):
+def causality_check(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None, aux=None):
     """因果双算门（多点截尾 + 未来扰动探针）。
 
     ① 多点截尾双算：单点截尾会被条件短路绕过——`closes[i+1]` 只在嵌套内层求值，
@@ -586,7 +824,10 @@ def causality_check(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None
        且不依赖行情恰好触发（探针优先落在极端主动流 bar 上）。
     """
     n = len(closes)
-    sig_full = list(_call(fn, closes, highs, lows, volumes, p, deltas, cvdns))
+    wants_aux = _accepts_aux(fn)
+    if wants_aux and aux is None:
+        aux = _synthetic_aux(n)
+    sig_full = list(_call(fn, closes, highs, lows, volumes, p, deltas, cvdns, aux=aux))
     ok, why = validate_output(sig_full, n)
     if not ok:
         return {"match": 0.0, "checked_bars": 0, "reason": why}
@@ -596,10 +837,12 @@ def causality_check(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None
     cuts = [c for c in cuts if 1 <= c < n]
     worst, checked = 1.0, 0
     for c in cuts:
+        aux_pre = {ak: av[:c] for ak, av in aux.items()} if aux is not None else None
         try:
             sig_pre = list(_call(fn, closes[:c], highs[:c], lows[:c], volumes[:c], p,
                                  deltas[:c] if deltas else None,
-                                 cvdns[:c] if cvdns else None))
+                                 cvdns[:c] if cvdns else None,
+                                 aux=aux_pre))
         except Exception as e:  # noqa: BLE001 —— 截尾即越界，本身就是未来函数铁证
             return {"match": 0.0, "checked_bars": checked,
                     "reason": f"截尾@{c}执行失败(越界读未来): {type(e).__name__}: {e}"}
@@ -619,14 +862,23 @@ def causality_check(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None
         h2 = list(highs[:ip + 1]) + [highs[ip] * 50.0] * tail
         l2 = list(lows[:ip + 1]) + [max(lows[ip] * 0.02, 1e-9)] * tail
         v2 = list(volumes[:ip + 1]) + [base_v * 50.0] * tail
-        d2 = cv2 = None
+        d2 = cv2 = aux2 = None
         if deltas is not None:
             amp = max((abs(x) for x in deltas[:ip + 1]), default=1.0) * 50.0
             d2 = list(deltas[:ip + 1]) + [amp] * tail
         if cvdns is not None:
             cv2 = list(cvdns[:ip + 1]) + [1.0] * tail
+        if aux is not None:
+            aux2 = {}
+            for ak, av in aux.items():
+                if ak == "utc_hour":
+                    aux2[ak] = list(av[:ip + 1]) + [float((ip + 12 + j) % 24) for j in range(tail)]
+                elif ak == "btc_ret":
+                    aux2[ak] = list(av[:ip + 1]) + [0.08 if j % 2 == 0 else -0.08 for j in range(tail)]
+                else:
+                    aux2[ak] = list(av[:ip + 1]) + [0.01] * tail
         try:
-            sig_alt = list(_call(fn, c2, h2, l2, v2, p, d2, cv2))
+            sig_alt = list(_call(fn, c2, h2, l2, v2, p, d2, cv2, aux=aux2))
         except Exception:  # noqa: BLE001 —— 扰动段不可算则跳过该探针
             continue
         ok, why = validate_output(sig_alt, n)
@@ -647,10 +899,11 @@ def causality_check(fn, closes, highs, lows, volumes, p, deltas=None, cvdns=None
 def perf_check(fn, n_bars=20000, params_dict=None):
     """性能预算：按 2 万根实测外推 10 万根耗时（用 schema 默认参数真实调用）。"""
     closes, highs, lows, volumes, deltas, cvdns = _synthetic(n_bars, seed=7)
+    aux = _synthetic_aux(n_bars, seed=11) if _accepts_aux(fn) else None
     p = dict(params_dict or {})
     t0 = time.time()
     try:
-        sig = _call(fn, closes, highs, lows, volumes, p, deltas, cvdns)
+        sig = _call(fn, closes, highs, lows, volumes, p, deltas, cvdns, aux=aux)
         validate_output(sig, n_bars)
     except Exception as e:  # noqa: BLE001
         return {"s_per_100k": 999.0, "reason": f"性能测试失败: {e}"}
@@ -799,15 +1052,16 @@ def register(name, code, param_schema, meta=None, sample_closes=None):
                       "已闭合 bar，例如用 i-1 放量 + i 收盘确认）")
 
     # ② 运行时读取护栏：与分支/数据无关，任何实际执行的未来读取立即暴露。
+    aux_syn = _synthetic_aux(len(closes)) if _accepts_aux(fn) else None
     ok_g, detail_g = runtime_guard_check(code, closes, highs, lows, volumes,
-                                         deltas, cvdns, defaults)
+                                         deltas, cvdns, defaults, aux=aux_syn)
     if not ok_g:
         return None, f"前视硬拦截(运行时护栏)：{detail_g}"
 
     # ③ 双算门（截尾 + 扰动探针）：只用于兜住"全序列统计"类泄漏。
     #    已知局限：对 off-by-one 前向读取灵敏度极低（每探针仅 1 根 bar），
     #    故它**不是**主要防线，①②才是。
-    gate = causality_check(fn, closes, highs, lows, volumes, defaults, deltas, cvdns)
+    gate = causality_check(fn, closes, highs, lows, volumes, defaults, deltas, cvdns, aux=aux_syn)
     if gate["match"] < 1.0:
         return None, f"因果门未过(一致率{gate['match']:.1%})：信号依赖了未来数据 {gate.get('reason','')}"
     # 真实数据因果门：调用方未显式提供时，兜底取一段真实收盘价复算（c1122 事故后接线，
@@ -820,7 +1074,8 @@ def register(name, code, param_schema, meta=None, sample_closes=None):
         l2 = [c * 0.999 for c in s2]
         v2 = [1000.0] * len(s2)
         d2, c2 = _flow_series(s2, v2)
-        gate2 = causality_check(fn, s2, h2, l2, v2, defaults, d2, c2)
+        a2 = _synthetic_aux(len(s2), seed=19) if _accepts_aux(fn) else None
+        gate2 = causality_check(fn, s2, h2, l2, v2, defaults, d2, c2, aux=a2)
         if gate2["match"] < 1.0:
             return None, (f"真实数据因果门未过(一致率{gate2['match']:.1%})："
                           f"信号依赖了未来数据 {gate2.get('reason','')}")
@@ -837,8 +1092,9 @@ def register(name, code, param_schema, meta=None, sample_closes=None):
     fname = key + ".py"
     with open(os.path.join(signals_dir(), fname), "w", encoding="utf-8") as f:
         f.write(code)
+    sig_args = 8 if _accepts_aux(fn) else (7 if _pos_arity(fn) >= 7 else 5)
     reg[key] = {"file": fname, "params": param_schema,
-                "sig_args": 7 if _arity(fn) >= 7 else 5,
+                "sig_args": sig_args,
                 "market_state": str(meta.get("market_state", "未标注")),
                 "invalidation": str(meta.get("invalidation", "未标注")),
                 "rationale": str(meta.get("rationale", ""))[:300],

@@ -11,13 +11,18 @@ Step 3/4（赔率精算、静态合规）本质是**算术与规则**，LLM 在�
 `PIPELINE_TELEMETRY` 四键契约不变（陷阱 #9），后两键如实记录确定性耗时与拦截计数。
 """
 
+import json
 import logging
 import math
+import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
+import factor_combo
 import llm
+import params
 
 log = logging.getLogger("worker_pipeline")
 
@@ -66,13 +71,14 @@ def _call_worker(prompt: str, model: str, timeout: int, step_name: str) -> Optio
     """
     strict_prompt = prompt + ("\n\n【输出纪律】直接输出最终 JSON，"
                               "不要输出任何推理过程、分析或解释文字。")
+    temp = 0.45 if step_name == "AlphaMiner" else 0.2
     last_raw, last_err = "", ""
     for attempt in (1, 2):
         try:
             raw = llm._chat_ark(
                 [{"role": "user", "content": strict_prompt}],
                 max_tokens=WORKER_MAX_TOKENS,
-                temperature=0.2,
+                temperature=temp,
                 model=model,
                 timeout=timeout,
                 reasoning_effort="low",   # 2026-09-18 用户裁定：非 CEO 角色最低推理
@@ -103,7 +109,7 @@ def _call_worker(prompt: str, model: str, timeout: int, step_name: str) -> Optio
         data = llm.chat_json(
             [{"role": "user", "content": prompt}],
             max_tokens=WORKER_MAX_TOKENS,
-            temperature=0.2,
+            temperature=temp,
             tier="worker",
         )
         if isinstance(data, dict):
@@ -163,18 +169,26 @@ def _telemetry(step: str, status: str, **extra):
 SHARED_QUANT_PREFIX = (
     "【量化中台统一宪法与设计铁律（Binance USDT-M 混合永续池：Crypto + TradFi）】\n"
     "1. 标的池与周期：面向 Binance USDT-M 混合永续合约池（Crypto 主流币与 TradFi 美股/ETF/大宗商品"
-    "永续按近 30 日 USDT 成交额动态排序轮换），周期限 '15m'（首选）/ '5m' / '1h' / '4h'；\n"
-    "2. 非对称赔率与正交协同 (D-001 / D-026 / D-028)：严禁单因子裸奔，优先构造具有明确"
-    "经济学因果逻辑、低假阳性与跨家族正交性的多因子信号组合；\n"
+    "永续按近 30 日 USDT 成交额动态排序轮换），周期推荐 '1h' / '4h' / '15m'（'5m' 仅在明确高频微结构需求时使用）；\n"
+    "2. 非对称赔率与正交协同 (D-001 / D-026 / D-028 / D-091)：严禁单因子裸奔，优先构造具有明确"
+    "经济学因果逻辑、低假阳性与跨家族正交性的多因子信号组合（template 支持 factor_consensus / factor_rank / factor_combo）；\n"
     "3. 重点特征方向：兼顾 Crypto 24/7 连续订单流与能流吸收（CVD / Taker Delta）、波动率挤压相变"
-    "（Squeeze / Expansion），以及 TradFi 盘前盘后开盘跳空缺口、时段流动性迁移与日内动量持续性，"
-    "避免传统自相关均线指标；\n"
+    "（Squeeze / Expansion）、非 OHLCV 结构特征（资金费率拥挤/动量、美股开盘时段漂移、BTC 领先滞后传导），"
+    "以及 TradFi 盘前盘后开盘跳空缺口与日内动量持续性，避免传统自相关均线指标；\n"
     "4. 状态门控与门限纪律：state_gate 推荐 vol_expand（首选）、trend_up、trend_down 或 null；"
     "严禁使用 vol_squeeze（c1045 证实假突破严重亏损）；组合含 2~3 个不同家族正交因子，"
     "权重总和归一化为 1.0，门限 score_threshold 必须在 0.60 ~ 0.75 之间；\n"
     "5. 真实因子存在性铁律：严禁发明、改写、缩写或补后缀（如 xxx_v1_v1），"
     "所有因子名必须严格照抄下方真实因子库中的原文，否则整条提案在回测层必然加载失败；\n"
     "6. 输出铁律：严格输出单个合法 JSON 对象，不要输出 markdown 代码围栏、推理过程或任何 JSON 以外的文字。\n\n"
+)
+
+
+_STRUCTURAL_NON_OHLCV_CATALOG = (
+    "funding_crowding",
+    "funding_momentum",
+    "session_open_drift",
+    "btc_lead_lag",
 )
 
 
@@ -187,17 +201,123 @@ def _build_shared_epoch_prefix(state: Dict[str, Any]) -> Tuple[str, List[str]]:
     except Exception as e:  # noqa: BLE001 —— 策略模块读取异常时回退内置备用池并显式告警
         log.warning("Worker epoch_pool_and_delta fallback to CORE_FACTOR_POOL: %s", e)
         _pool = "- " + ", ".join(f["name"] for f in CORE_FACTOR_POOL[:20]) + "\n"
+    structural_line = (
+        "- 内建非OHLCV结构因子(4个可选，严格因果): "
+        + ", ".join(_STRUCTURAL_NON_OHLCV_CATALOG)
+        + "\n"
+    )
     prefix = (
         SHARED_QUANT_PREFIX
         + "【可用真实因子库（Epoch 快照，只能从中选择，写清单外的名字会被硬门拒绝）】:\n"
-        + f"{str(_pool).rstrip()}\n\n"
+        + f"{str(_pool).rstrip()}\n"
+        + structural_line
+        + "\n"
     )
     return prefix, list(delta_burned or [])
 
 
+def _read_research_briefs_block(top: int = 4) -> str:
+    """Read `D_KNOWLEDGE / research_briefs.json` (if present) for AlphaMiner."""
+    try:
+        bpath = Path(config.D_KNOWLEDGE) / "research_briefs.json"
+        if not bpath.exists():
+            return ""
+        raw = json.loads(bpath.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("AlphaMiner 读取 research_briefs.json 失败: %s", e)
+        return ""
+    if isinstance(raw, dict):
+        items = raw.get("briefs") or raw.get("hypotheses") or raw.get("items") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return ""
+    lines: List[str] = []
+    for item in items[:max(1, top)]:
+        if isinstance(item, str):
+            txt = item.strip()
+            if txt:
+                lines.append(f"- {txt[:180]}")
+            continue
+        if not isinstance(item, dict):
+            continue
+        topic = str(item.get("topic") or item.get("title") or "").strip()
+        hyp = str(item.get("hypothesis") or item.get("summary") or item.get("mechanism") or "").strip()
+        tfs = item.get("target_tfs") or ([item["tf"]] if item.get("tf") else [])
+        data_need = item.get("data_needed") or []
+        parts = []
+        if topic:
+            parts.append(topic[:80])
+        if hyp and hyp != topic:
+            parts.append(hyp[:140])
+        if isinstance(data_need, list) and data_need:
+            parts.append("数据=" + "+".join(str(x) for x in data_need[:3]))
+        if isinstance(tfs, list) and tfs:
+            parts.append("周期=" + "/".join(str(x) for x in tfs[:3]))
+        if parts:
+            lines.append("- " + " | ".join(parts))
+    if not lines:
+        return ""
+    return "【外部非OHLCV研究简报（优先转化为可验证特征组合）】:\n" + "\n".join(lines) + "\n\n"
+
+
+def _persist_worker_hypothesis(hyp: Any, cycle: int = 0) -> bool:
+    """Persist deduplicated non-empty Worker `new_hypothesis` into `D_EVOLUTION/worker_hypotheses.json` (cap 30)."""
+    if not isinstance(hyp, dict) or not hyp:
+        return False
+    name = str(hyp.get("name") or hyp.get("topic") or "").strip()[:80]
+    mechanism = str(hyp.get("mechanism") or hyp.get("hypothesis") or hyp.get("idea") or "").strip()[:240]
+    data_source = str(hyp.get("data_source") or "").strip()[:60]
+    target_tf = str(hyp.get("target_tf") or hyp.get("tf") or "").strip()[:16]
+    if not name and not mechanism:
+        return False
+
+    rec = {
+        "name": name,
+        "mechanism": mechanism,
+        "data_source": data_source,
+        "target_tf": target_tf,
+        "hypothesis": f"{name}: {mechanism}".strip(": ") if (name and mechanism) else (name or mechanism),
+        "cycle": int(cycle or 0),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    wh_path = Path(config.D_EVOLUTION) / "worker_hypotheses.json"
+    existing: List[Dict[str, Any]] = []
+    try:
+        if wh_path.exists():
+            raw = json.loads(wh_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                raw = raw.get("hypotheses") or []
+            if isinstance(raw, list):
+                existing = [x for x in raw if isinstance(x, dict)]
+    except Exception as e:  # noqa: BLE001
+        log.warning("读取 worker_hypotheses.json 失败（将重建）: %s", e)
+        existing = []
+
+    def _dedupe_key(entry: Dict[str, Any]) -> Tuple[str, str]:
+        en = str(entry.get("name") or entry.get("topic") or "").strip().lower()
+        em = str(entry.get("mechanism") or entry.get("hypothesis") or "").strip().lower()
+        return (en, em)
+
+    new_key = _dedupe_key(rec)
+    filtered = [x for x in existing if _dedupe_key(x) != new_key]
+    filtered.append(rec)
+    capped = filtered[-30:]
+
+    try:
+        wh_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = wh_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(capped, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, wh_path)
+        return True
+    except OSError as e:
+        log.warning("写入 worker_hypotheses.json 失败: %s", e)
+        return False
+
+
 def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dict[str, Any]]:
     """Worker 1: 因子特征挖掘师（Alpha Miner）。
-    专注挖掘 CVD 能流、Taker 吸收、波动率挤压等底层异构特征。
+    专注挖掘 CVD 能流、Taker 吸收、波动率挤压与非 OHLCV 结构特征。
     """
     model = getattr(config, "ARK_MODEL_MINER", "deepseek-v4-flash")
     timeout = getattr(config, "WORKER_STEP_TIMEOUT", 20)
@@ -205,6 +325,7 @@ def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dic
     # T3（2026-09-12）：注入**真实注册因子清单**（Epoch 冻结前缀，Step 1/2 共享）。
     shared_prefix, delta_burned = _build_shared_epoch_prefix(state)
     rules_block = f"{distilled_rules.strip()}\n\n" if (distilled_rules and distilled_rules.strip()) else ""
+    briefs_block = _read_research_briefs_block(top=4)
     delta_block = (
         f"⛔ 本 Epoch 新增烧透禁用因子（禁止提名）: {', '.join(delta_burned)}\n\n"
         if delta_burned else ""
@@ -212,25 +333,30 @@ def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dic
     prompt = (
         shared_prefix
         + rules_block
+        + briefs_block
         + delta_block
         + "你是量化团队的【因子特征挖掘师 (Alpha Miner)】。\n"
         + "你的职责：为 Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品按 30 日成交额动态排序），"
-        + "从上方**已注册的真实因子库**中筛选 3~4 个"
-        + "具有经济学因果逻辑、正交性高的微观结构与量价因子。\n\n"
+        + "从上方**已注册的真实因子库**与**4 个内建非 OHLCV 结构因子**（funding_crowding, funding_momentum, session_open_drift, btc_lead_lag）中筛选 3~4 个"
+        + "具有经济学因果逻辑、正交性高的微观结构、跨资产/资金费率与量价因子。\n\n"
         + "【设计要求】:\n"
-        + "1. 重点选取能流与吸收（CVD/Taker Delta）、波动率相变（Squeeze）、开盘跳空/日内持续性与长影线反转类；\n"
+        + "1. 重点选取非 OHLCV 结构特征（funding_crowding / funding_momentum / session_open_drift / btc_lead_lag）、"
+        + "能流吸收（CVD/Taker Delta）与波动率相变（Squeeze），避免重复挑选同一批纯 OHLCV 因子；\n"
         + "2. 避免传统自相关均线指标，强调因果驱动；\n"
-        + "3. **严禁发明新因子名**（如 xxx_v1_v1）——因子必须真实可加载，"
-        + "否则整条提案在回测层必然报错；\n"
+        + "3. **严禁发明 factors 数组中的新因子名**（如 xxx_v1_v1）——factors[*].name 必须真实可加载；"
+        + "若你有未被现有因子覆盖的新机制灵感，请放进可选字段 new_hypothesis 供知识层评估；\n"
         + "4. 若清单中确有多个语义相近的候选，选择你最确信能加载成功的那个；\n"
         + "5. 只输出 JSON: {\n"
         + '  "factors": [\n'
-        + '    {"name": "<清单中的真实因子名>", "family": "orderflow|volatility|momentum|reversal", "idea": "两句话经济学因果逻辑", "suitable_state": "vol_expand|trend_up|trend_down|none"}\n'
-        + "  ]\n"
+        + '    {"name": "<清单中的真实因子名>", "family": "orderflow|volatility|momentum|reversal|funding|session|cross_asset", "idea": "两句话经济学因果逻辑", "suitable_state": "vol_expand|trend_up|trend_down|none"}\n'
+        + "  ],\n"
+        + '  "new_hypothesis": {"name": "可选新机制假设名(无则省略或留空)", "mechanism": "因果机制描述", "data_source": "funding|btc_ret|utc_hour|orderflow|ohlcv", "target_tf": "1h"}\n'
         + "}"
     )
 
     res = _call_worker(prompt, model, timeout, "AlphaMiner")
+    if isinstance(res, dict) and res.get("new_hypothesis"):
+        _persist_worker_hypothesis(res.get("new_hypothesis"), cycle=int(state.get("cycle") or 0))
     factors = (res.get("factors") if res else None) or []
     if not isinstance(factors, list) or len(factors) < 2:
         return CORE_FACTOR_POOL[:4]
@@ -238,14 +364,14 @@ def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dic
     # T3 出口过滤：LLM 仍可能无视约束发明名字 —— 存在性硬门在此兜底。
     # 不做模糊匹配；只接受 factor_combo 判真的名字（并解析为注册表真名）。
     try:
-        import factor_combo
+        import factor_combo as _fc
         _clean = []
         _dropped = []
         for f in factors:
             if not isinstance(f, dict):
                 continue
             _nm = str(f.get("name") or "").strip()
-            _real = factor_combo.resolve_factor_name(_nm)
+            _real = _fc.resolve_factor_name(_nm)
             if _real:
                 f = dict(f)
                 f["name"] = _real
@@ -266,7 +392,8 @@ def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dic
 
 def _step_architect_combos(mined_factors: List[Dict[str, Any]], state: Dict[str, Any], distilled_rules: str) -> List[Dict[str, Any]]:
     """Worker 2: 多因子组合架构师（Combo Architect）。
-    设计状态门控 (State Gate) 与 2~3 个正交因子的动态加权协同。
+    设计多模板（factor_consensus / factor_rank / factor_combo）、多周期（1h / 4h / 15m）
+    与现代自适应出场（breakeven_r / ignore_signal_exit / max_hold_bars / ATR）。
     """
     model = getattr(config, "ARK_MODEL_ARCHITECT", "deepseek-v4-flash")
     timeout = getattr(config, "WORKER_STEP_TIMEOUT", 20)
@@ -286,19 +413,29 @@ def _step_architect_combos(mined_factors: List[Dict[str, Any]], state: Dict[str,
         + f"【本轮 AlphaMiner 筛出底层因子（必须从中组合）】:\n{f_desc}\n\n"
         + "你是量化团队的【多因子组合架构师 (Combo Architect)】。\n"
         + "你的职责：面向 Binance USDT-M 混合永续池（Crypto + TradFi 永续），"
-        + "将上述底层因子组合成严谨的【D-003 factor_combo 状态门控策略】。\n\n"
+        + "将上述底层因子组合成严谨的多因子状态门控策略（D-003 / D-091）。\n\n"
         + "【架构要求】:\n"
-        + "1. 每个组合必须包含 2~3 个不同家族的正交因子（如 能流 + 波动率扩张），权重总和归一化为 1.0；\n"
-        + "2. 状态门控 state_gate：推荐 vol_expand (首选), trend_up, trend_down, 或 null；严禁 vol_squeeze；\n"
-        + "3. 门限 score_threshold 必须在 0.60 ~ 0.75 之间，周期 tf 仅限 '15m' 或 '5m' 或 '1h'；\n"
-        + "4. **因子名必须严格照抄上方【本轮 AlphaMiner 筛出底层因子】中的原文**，严禁改写或发明新名。\n\n"
+        + "1. template 可选 'factor_consensus'（推荐，跨因子一致性条件化）、'factor_rank'（秩合成）或 'factor_combo'（Z分数加权）；\n"
+        + "2. 周期 tf 优先选择 '1h' 或 '4h'，也可选 '15m'（仅在明确高频微结构逻辑时才用 '5m'）；\n"
+        + "3. 每个组合必须包含 2~3 个不同家族的正交因子，权重总和归一化为 1.0；\n"
+        + "4. 状态门控 state_gate：推荐 vol_expand (首选), trend_up, trend_down, 或 null；严禁 vol_squeeze；\n"
+        + "5. 门限 score_threshold 必须在 0.60 ~ 0.75 之间；可指定现代波段出场键："
+        + "sl_atr (1.0~3.0)、tp_atr (3.0~9.0)、trail_atr (1.5~4.0)、breakeven_r (0.8~2.0)、ignore_signal_exit (0或1)、max_hold_bars (24~96)；\n"
+        + "6. **因子名必须严格照抄上方【本轮 AlphaMiner 筛出底层因子】中的原文**，严禁改写或发明新名。\n\n"
         + "只输出 JSON: {\n"
         + '  "combos": [\n'
         + '    {\n'
+        + '      "template": "factor_consensus",\n'
         + '      "symbol": "BTCUSDT",\n'
-        + '      "tf": "15m",\n'
+        + '      "tf": "1h",\n'
         + '      "state_gate": "vol_expand",\n'
         + '      "score_threshold": 0.65,\n'
+        + '      "sl_atr": 2.0,\n'
+        + '      "tp_atr": 6.0,\n'
+        + '      "trail_atr": 2.5,\n'
+        + '      "breakeven_r": 1.2,\n'
+        + '      "ignore_signal_exit": 1,\n'
+        + '      "max_hold_bars": 72,\n'
         + '      "factors": [\n'
         + '        {"name": "因子A", "weight": 0.40, "direction": 1},\n'
         + '        {"name": "因子B", "weight": 0.35, "direction": 1},\n'
@@ -558,10 +695,15 @@ def _factor_lookahead_check(prop, diag: Optional[Dict[str, Any]] = None):
     return bad
 
 
-# ATR 自适应出场 / 入场确认键（v5.0 §2.4.1）。这些是**纯执行层键**：改它们不改信号
-# （与 backtest_lib._EXEC_ONLY_KEYS 同一集合），故可安全地在机械加固点保留/注入。
-_EXIT_OPTIONAL_KEYS = ("sl_atr", "tp_atr", "trail_atr", "trail_act",
-                       "confirm_pct", "confirm_max_wait")
+# ATR 自适应出场 / 现代波段出场 / 入场确认键（v5.0 §2.4.1 + D-143）。这些是**纯执行层键**：
+# 改它们不改信号（与 backtest_lib._EXEC_ONLY_KEYS 同一集合），故可安全地在机械加固点保留/注入。
+_EXIT_OPTIONAL_KEYS = (
+    "sl_atr", "tp_atr", "trail_atr", "trail_act",
+    "breakeven_r", "ignore_signal_exit", "max_hold_bars",
+    "confirm_pct", "confirm_max_wait",
+)
+_EXIT_ZERO_ALLOWED_KEYS = frozenset(("breakeven_r", "ignore_signal_exit", "max_hold_bars"))
+_EXIT_INT_KEYS = frozenset(("confirm_max_wait", "ignore_signal_exit", "max_hold_bars"))
 # 缺失时注入的默认非对称凸性出场：1.5R 止损 / 4.5R 止盈 = 3:1（规格书 §2.4.1 示例）。
 # D-135 返工（终审怀疑 #2）：补 trail_atr=2.0——此前缺该键 ⇒ 撮合层 sl/tp 走 ATR 而
 # trail 回落固定百分比（≈1.8%），形成畸形混血出场（VPS c15034/c15046 实证）。
@@ -569,13 +711,19 @@ _ATR_DEFAULTS = {"sl_atr": 1.5, "tp_atr": 4.5, "trail_atr": 2.0}
 
 
 def _mechanic_harden(raw_prop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """代码级机械硬修正：确保 100% 遵守 D-001/D-003/D-026/D-028 规范。
+    """代码级机械硬修正：确保 100% 遵守 D-001/D-003/D-026/D-028/D-091/D-143 规范。
 
-    v5.0：并保留/注入 ATR 自适应出场键（`_EXIT_OPTIONAL_KEYS`），上游已设值绝不覆写。
+    v5.0 + D-143：保留多模板（factor_consensus / factor_rank / factor_combo）、多周期（1h/4h/15m/5m）
+    与现代波段出场键（breakeven_r / ignore_signal_exit / max_hold_bars / *_atr），
+    并通过 `params.normalize()` 做边界钳位与参数归一。
     """
     try:
         p_dict = raw_prop.get("params", raw_prop)
-        tf = str(raw_prop.get("tf") or p_dict.get("tf") or "15m").lower()
+        if not isinstance(p_dict, dict):
+            p_dict = {}
+        raw_tpl = str(raw_prop.get("template") or p_dict.get("template") or "factor_combo").strip()
+        template = raw_tpl if raw_tpl in factor_combo.MULTIFACTOR_TEMPLATES else "factor_combo"
+        tf = str(raw_prop.get("tf") or p_dict.get("tf") or "15m").strip().lower()
         if tf not in ("1m", "5m", "15m", "1h", "4h"):
             tf = "15m"
 
@@ -585,22 +733,24 @@ def _mechanic_harden(raw_prop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 {"name": "squeeze_breakout_trigger_v1", "weight": 0.5, "direction": 1},
                 {"name": "delta_thrust_breakout_v1", "weight": 0.5, "direction": 1},
             ]
+        else:
+            factors = [dict(f) for f in factors if isinstance(f, dict)]
+            if len(factors) < 2:
+                factors = [
+                    {"name": "squeeze_breakout_trigger_v1", "weight": 0.5, "direction": 1},
+                    {"name": "delta_thrust_breakout_v1", "weight": 0.5, "direction": 1},
+                ]
 
         # 归一化权重
-        tot_w = sum(float(f.get("weight", 0.0)) for f in factors)
+        tot_w = sum(abs(float(f.get("weight", 0.0))) for f in factors)
         if tot_w <= 1e-6:
-            tot_w = 1.0
             for f in factors:
                 f["weight"] = round(1.0 / len(factors), 4)
         else:
             for f in factors:
-                f["weight"] = round(float(f.get("weight", 0.0)) / tot_w, 4)
+                f["weight"] = round(abs(float(f.get("weight", 0.0))) / tot_w, 4)
 
         # ── 固定百分比出场坐标系（D-026 非对称赔率 + D-028 移动止损地板）──
-        # D-136（N2）：本段**保留不动**。它是固定坐标系的**单一实现**，未来若关掉 ATR
-        # 注入（_ATR_DEFAULTS 空 / 白名单退化 / 上游显式关闭 ATR），出场必须仍由它生效。
-        # 两套坐标系「互斥」的约束不在**计算处**，而在**写出处**（见本函数 return 前的
-        # _atr_on 门禁）：算而不写是合法的，算了又写才是事故 3 的「并存」。
         sl = float(p_dict.get("sl") or (0.010 if tf in ("1m", "5m") else 0.018))
         tp = float(p_dict.get("tp") or (0.030 if tf in ("1m", "5m") else 0.054))
         trail = float(p_dict.get("trail") or sl)
@@ -627,9 +777,7 @@ def _mechanic_harden(raw_prop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         else:
             state_gate = "vol_expand"
 
-        # ── ATR 自适应出场（v5.0 §2.4.1）：上游已设值一律保留，缺失才注入默认 ──
-        # 边界钳位的单一真源是 params.OPTIONAL_BOUNDS（下游 normalize 执行）⇒ 此处只做
-        # 类型/有限性/正性粗校验，不复制第二份边界字面量（D-090：判据只能有一份实现）。
+        # ── ATR 自适应出场 & 现代波段出场（上游已设值保留，缺失才注入 ATR 默认） ──
         exits: Dict[str, Any] = {}
         for k in _EXIT_OPTIONAL_KEYS:
             v = p_dict.get(k)
@@ -642,52 +790,53 @@ def _mechanic_harden(raw_prop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             except (TypeError, ValueError):
                 log.warning("Mechanic harden 丢弃非法出场键 %s=%r（其余键保留）", k, v)
                 continue
-            if not math.isfinite(fv) or fv <= 0:
-                log.warning("Mechanic harden 丢弃非正/非有限出场键 %s=%r（其余键保留）", k, v)
+            if not math.isfinite(fv):
+                log.warning("Mechanic harden 丢弃非有限出场键 %s=%r（其余键保留）", k, v)
                 continue
-            if k == "confirm_max_wait":
-                if fv < 1:
-                    log.warning("Mechanic harden 丢弃 %s=%r（须 >=1 根）", k, v)
+            if k in _EXIT_ZERO_ALLOWED_KEYS:
+                if fv < 0:
+                    log.warning("Mechanic harden 丢弃负值出场键 %s=%r（其余键保留）", k, v)
                     continue
-                exits[k] = int(fv)
+            elif fv <= 0:
+                log.warning("Mechanic harden 丢弃非正出场键 %s=%r（其余键保留）", k, v)
+                continue
+            if k == "confirm_max_wait" and fv < 1:
+                log.warning("Mechanic harden 丢弃 %s=%r（须 >=1 根）", k, v)
+                continue
+            if k in _EXIT_INT_KEYS:
+                exits[k] = int(round(fv))
             else:
                 exits[k] = round(fv, 4)
-        # D-135-RW（终审对抗 #3 高危旁路闭合）：① 全缺 ⇒ 三件套全注（原语义）；
-        # ② 部分 ATR 键输入（如上游 LLM 只幻觉出 sl_atr）曾因全有全无守卫整段跳过
-        # ⇒ 产出 {sl_atr}+固定 tp/trail 的畸形混血（怀疑 #2 同族旁路）⇒ 逐键补齐。
-        # 上游已设值一律保留（白名单语义不变，锁 b 钉着）。
+
         if any(exits.get(_k) for _k in _ATR_DEFAULTS):
             for _ak, _av in _ATR_DEFAULTS.items():
                 if not exits.get(_ak):
                     exits[_ak] = _av
         else:
             exits.update(_ATR_DEFAULTS)
-        # D-135 返工（终审怀疑 #2）：严禁用固定百分比预填 trail_act 短路撮合层动态 1R 缓冲
-        # ——动态值必须由 backtest_lib 按 active_sl_pct 现算（backtest_lib 陷阱4 分支：
-        # trail_act 缺省/0 时 active_trail_act = max(active_sl_pct, 0.008)，随 ATR 出场自缩放）。
-        # 旧预填用本处静态 sl 算出固定 trail_act 塞进 params，高波动时（动态 1R 可达 3.75%）
-        # 浮盈刚过旧 1R 就武装 1.8% 窄追踪，把 4.5×ATR 大止盈当场锁喉（陷阱 #4 复辟，
-        # VPS c15034/c15046 实证畸形混血 params）。上游显式设 trail_act 仍经 _EXIT_OPTIONAL_KEYS
-        # 白名单保留，本处只不再合成它。
-        # 缺失键注入的默认非对称出场已在上方 exits.update(_ATR_DEFAULTS)（含 trail_atr）。
 
-        # D-136（N2 闭环）：出场坐标系互斥 —— ATR 三键启用时**绝不写**固定 sl/tp/trail
-        #（backtest_lib:1406-1408 里 ATR>0 无条件覆盖固定键；并存即事故 3 的"两套坐标系
-        # 并存"）。此处是 wp 种子的唯一出口，纯化后下游不再有"ATR 生效而固定键陪葬"的形态。
         _atr_on = any(exits.get(_k) for _k in ("sl_atr", "tp_atr", "trail_atr"))
         _fixed_exits = {} if _atr_on else {"sl": sl, "tp": tp, "trail": trail}
+        raw_params: Dict[str, Any] = {
+            "factors": factors,
+            "method": str(p_dict.get("method") or "weighted_score"),
+            "score_threshold": score_th,
+            "state_gate": state_gate,
+            **_fixed_exits,
+            **exits,
+        }
+        if template == "factor_consensus" and p_dict.get("consensus_q") is not None:
+            raw_params["consensus_q"] = p_dict.get("consensus_q")
+        if p_dict.get("direction_mode"):
+            raw_params["direction_mode"] = p_dict.get("direction_mode")
+        norm_params = params.normalize(template, raw_params)
+        if not norm_params or not norm_params.get("factors"):
+            return None
         return {
-            "template": "factor_combo",
+            "template": template,
             "symbol": "BTCUSDT",
             "tf": tf,
-            "params": {
-                "factors": factors,
-                "method": "weighted_score",
-                "score_threshold": score_th,
-                "state_gate": state_gate,
-                **_fixed_exits,
-                **exits,
-            },
+            "params": norm_params,
             "rationale": raw_prop.get("rationale") or "4-Worker 流水线质检放行",
         }
     except Exception as e:

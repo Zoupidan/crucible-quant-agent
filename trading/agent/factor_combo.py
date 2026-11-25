@@ -86,6 +86,21 @@ def clear_factor_caches() -> None:
     """清空 Tier-2 缓存（验收 A6a 的冷算对照轨 / 单测隔离用）。"""
     _FACTOR_CACHE.clear()
     _NORM_FACTOR_CACHE.clear()
+    _BTC_SERIES_CACHE.clear()
+
+
+def _rows_aux_fingerprint(rows: Sequence[Dict[str, Any]]) -> tuple:
+    """非 OHLC 列内容哈希：volume / taker_buy / funding_rate / ts。"""
+    if not rows:
+        return (0, 0, 0, 0)
+    try:
+        import backtest_lib
+        return backtest_lib._rows_aux_fingerprint(rows)
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+        return (hash(tuple(r.get("volume") for r in rows)),
+                hash(tuple(r.get("taker_buy") for r in rows)),
+                hash(tuple(r.get("funding_rate") for r in rows)),
+                hash(tuple(r.get("ts") for r in rows)))
 
 
 def _seq_fingerprint(
@@ -115,13 +130,10 @@ def _seq_fingerprint(
         import backtest_lib
         if row_fp is None:
             row_fp = backtest_lib._rows_fingerprint(rows)
-        if aux_fp is None:
-            aux_fp = backtest_lib._rows_aux_fingerprint(rows)
     except (ImportError, KeyError, TypeError, ValueError):
         row_fp = (len(rows), rows[0].get("ts"), rows[-1].get("ts"))
-        aux_fp = (hash(tuple(r.get("taker_buy") for r in rows)),
-                  hash(tuple(r.get("funding_rate") for r in rows)),
-                  hash(tuple(r.get("ts") for r in rows)))
+    if aux_fp is None:
+        aux_fp = _rows_aux_fingerprint(rows)
     return (row_fp, aux_fp, base)
 
 
@@ -166,6 +178,15 @@ def _cached_market_states(
 # **绝不用向后填充**（那等于把已知未来带回过去）。
 _FUNDING_PERIOD_S = 8 * 3600
 _FUNDING_CACHE: Dict[str, List[Tuple[int, float]]] = {}
+_BTC_SERIES_CACHE: Dict[Tuple[str, str], List[Tuple[int, float]]] = {}
+_TF_SECONDS = (
+    ("1m", 60),
+    ("5m", 300),
+    ("15m", 900),
+    ("1h", 3600),
+    ("4h", 14400),
+    ("1d", 86400),
+)
 
 
 def _funding_dir() -> str:
@@ -179,10 +200,23 @@ def _funding_dir() -> str:
     return os.path.join("data", "funding")
 
 
+def _crypto_perp_dir() -> str:
+    try:
+        import config
+        d = getattr(config, "D_DATA", None)
+        if d:
+            return os.path.join(str(d), "crypto_perp")
+    except Exception:
+        pass
+    return os.path.join("data", "crypto_perp")
+
+
 def _epoch_of(ts):
-    """ISO 字符串 → epoch 秒。**不带时区的一律按 UTC 解释**（数据层惯例）。"""
+    """ISO 字符串或 epoch → epoch 秒。**不带时区的一律按 UTC 解释**（数据层惯例）。"""
     if ts in (None, ""):
         return None
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return int(ts)
     import datetime as _dt
     try:
         d = _dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
@@ -191,6 +225,25 @@ def _epoch_of(ts):
     if d.tzinfo is not None:
         d = d.astimezone(_dt.timezone.utc).replace(tzinfo=None)
     return int(d.timestamp())
+
+
+def _utc_hour_of(ts) -> Optional[int]:
+    """Extract UTC hour (0..23) causally from an ISO string or epoch timestamp."""
+    if ts in (None, ""):
+        return None
+    import datetime as _dt
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        try:
+            return _dt.datetime.fromtimestamp(float(ts), tz=_dt.timezone.utc).hour
+        except (OSError, OverflowError, ValueError):
+            return None
+    try:
+        d = _dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone(_dt.timezone.utc)
+    return int(d.hour)
 
 
 def _load_funding_series(symbol: str) -> List[Tuple[int, float]]:
@@ -276,6 +329,279 @@ def funding_crowding(closes, params=None, rows=None):
             "——拒绝用 0 补齐（D-015）。请先跑 data.get_funding('%s') 补历史。"
             % (sym, covered, n, 100.0 * covered / max(1, n), sym))
     return out
+
+
+def funding_momentum(closes, params=None, rows=None):
+    """Strictly causal 8h funding-rate momentum: mean(last fast_periods) - mean(last slow_periods).
+
+    Only settlements with ts <= bar_ts are visible at each bar.
+    Fail-closed (D-015): missing _symbol, missing CSV, missing rows, or <90% coverage raises ValueError.
+    """
+    n = len(closes or [])
+    if not n:
+        return []
+    p = dict(params or {})
+    sym = str(p.get("_symbol") or "").strip().upper()
+    if not sym:
+        raise ValueError(
+            "funding_momentum 拿不到标的：params._symbol 为空。"
+            "必须由调用方以 _symbol 注入——缺失即诚实失败，不猜标的")
+    if not rows:
+        raise ValueError("funding_momentum 需要 rows 取 bar 时间轴（params 含 _symbol 也不够）")
+    series = _load_funding_series(sym)
+    if not series:
+        raise ValueError(
+            "funding_momentum: 无 %s 的资金费率历史（%s/%s.csv）——"
+            "拒绝以 0 伪造（D-015：宁可缺数据不可造数据）" % (sym, _funding_dir(), sym))
+    try:
+        fast = max(1, int(p.get("fast_periods", 3)))
+    except (TypeError, ValueError):
+        fast = 3
+    try:
+        slow = max(2, int(p.get("slow_periods", 12)))
+    except (TypeError, ValueError):
+        slow = 12
+    if fast >= slow:
+        fast = max(1, slow - 1)
+        if fast >= slow:
+            slow = fast + 1
+
+    import bisect as _bi
+    fts = [t for t, _ in series]
+    rates = [r for _, r in series]
+    pref = [0.0] * (len(rates) + 1)
+    for idx_r, r_val in enumerate(rates):
+        pref[idx_r + 1] = pref[idx_r] + float(r_val)
+
+    out: List[float] = []
+    covered = 0
+    for r in rows[:n]:
+        t = _epoch_of(r.get("ts")) if isinstance(r, dict) else None
+        if t is None:
+            out.append(0.0)
+            continue
+        cnt = _bi.bisect_right(fts, t)
+        if cnt <= 0:
+            out.append(0.0)
+            continue
+        covered += 1
+        if cnt < 2:
+            out.append(0.0)
+            continue
+        k_fast = min(fast, cnt)
+        k_slow = min(slow, cnt)
+        m_fast = (pref[cnt] - pref[cnt - k_fast]) / k_fast
+        m_slow = (pref[cnt] - pref[cnt - k_slow]) / k_slow
+        out.append(float(m_fast - m_slow))
+    if len(out) < n:
+        out.extend([0.0] * (n - len(out)))
+    if covered < 0.9 * n:
+        raise ValueError(
+            "funding_momentum: %s 的资金费率只覆盖 %d/%d 根 bar（%.1f%% < 90%%）"
+            "——拒绝用 0 补齐（D-015）。"
+            % (sym, covered, n, 100.0 * covered / max(1, n)))
+    return out
+
+
+def session_open_drift(closes, params=None, rows=None):
+    """Strictly causal UTC session-open drift normalized by rolling return volatility.
+
+    Active only inside [session_utc, (session_utc + window_hours) % 24) (midnight wrap safe);
+    outputs 0.0 outside the session window or during warmup (i < lookback).
+    Works across all symbols (Crypto + TradFi) with zero external file dependency.
+    """
+    n = len(closes or [])
+    if not n:
+        return []
+    if not rows:
+        raise ValueError("session_open_drift 需要 rows 取 bar 时间轴 ts")
+    p = dict(params or {})
+    try:
+        session_utc = max(0, min(23, int(p.get("session_utc", 13))))
+    except (TypeError, ValueError):
+        session_utc = 13
+    try:
+        window_hours = max(1, min(6, int(p.get("window_hours", 3))))
+    except (TypeError, ValueError):
+        window_hours = 3
+    try:
+        lookback = max(3, min(24, int(p.get("lookback", 6))))
+    except (TypeError, ValueError):
+        lookback = 6
+
+    vol_win = max(lookback, 24)
+    rets = [0.0] * n
+    win_sum = 0.0
+    win_sq = 0.0
+    cnt = 0
+    out = [0.0] * n
+
+    for i in range(n):
+        c_i = float(closes[i])
+        if i >= 1:
+            c_prev = float(closes[i - 1])
+            r_i = (c_i / c_prev - 1.0) if c_prev > 0 else 0.0
+            rets[i] = r_i
+            win_sum += r_i
+            win_sq += r_i * r_i
+            cnt += 1
+            if cnt > vol_win:
+                old_r = rets[i - vol_win]
+                win_sum -= old_r
+                win_sq -= old_r * old_r
+                cnt = vol_win
+
+        if i < lookback or i >= len(rows) or not isinstance(rows[i], dict):
+            continue
+        hour = _utc_hour_of(rows[i].get("ts"))
+        if hour is None or ((hour - session_utc) % 24) >= window_hours:
+            continue
+        c_lb = float(closes[i - lookback])
+        if c_lb <= 0:
+            continue
+        drift = c_i / c_lb - 1.0
+        if cnt >= 2:
+            m_r = win_sum / cnt
+            var_r = max(0.0, win_sq / cnt - m_r * m_r)
+            scale = math.sqrt(var_r) * math.sqrt(lookback)
+            if scale > 1e-8:
+                out[i] = max(-10.0, min(10.0, drift / scale))
+    return out
+
+
+def _infer_tf_from_rows(rows: Sequence[Dict[str, Any]], default: str = "1h") -> str:
+    """Infer timeframe causally from the first <=32 consecutive bar timestamp diffs."""
+    if not rows or len(rows) < 2:
+        return default
+    diffs: List[int] = []
+    prev_t = _epoch_of(rows[0].get("ts")) if isinstance(rows[0], dict) else None
+    for r in rows[1:min(len(rows), 32)]:
+        cur_t = _epoch_of(r.get("ts")) if isinstance(r, dict) else None
+        if prev_t is not None and cur_t is not None and cur_t > prev_t:
+            diffs.append(cur_t - prev_t)
+        if cur_t is not None:
+            prev_t = cur_t
+    if not diffs:
+        return default
+    diffs.sort()
+    med = diffs[len(diffs) // 2]
+    best_tf = default
+    best_dist = float("inf")
+    for tf_name, tf_sec in _TF_SECONDS:
+        dist = abs(med - tf_sec)
+        if dist < best_dist:
+            best_dist = dist
+            best_tf = tf_name
+    return best_tf
+
+
+def _parse_btc_rows(raw_rows: Sequence[Dict[str, Any]]) -> List[Tuple[int, float]]:
+    out: List[Tuple[int, float]] = []
+    for row in raw_rows or ():
+        if not isinstance(row, dict):
+            continue
+        t = _epoch_of(row.get("ts"))
+        c_raw = row.get("close")
+        if t is None or c_raw in (None, ""):
+            continue
+        try:
+            c = float(c_raw)
+        except (TypeError, ValueError):
+            continue
+        if c > 0 and math.isfinite(c):
+            out.append((t, c))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _load_btc_series(tf: str) -> List[Tuple[int, float]]:
+    """Load cached BTCUSDT bars from local crypto_perp/{tf}/BTCUSDT.csv (zero network)."""
+    base_dir = _crypto_perp_dir()
+    ckey = (base_dir, tf)
+    if ckey in _BTC_SERIES_CACHE:
+        return _BTC_SERIES_CACHE[ckey]
+    import csv as _csv
+    out: List[Tuple[int, float]] = []
+    try:
+        path = os.path.join(base_dir, tf, "BTCUSDT.csv")
+        with open(path, encoding="utf-8") as fh:
+            out = _parse_btc_rows(list(_csv.DictReader(fh)))
+    except OSError:
+        out = []
+    _BTC_SERIES_CACHE[ckey] = out
+    return out
+
+
+def btc_lead_lag(closes, params=None, rows=None):
+    """Strictly causal cross-asset BTC lead-lag spread: lagged BTC return minus target return.
+
+    Returns [0.0] * len(closes) cleanly if symbol is BTCUSDT, BTC cache is missing,
+    or causal timestamp coverage < 80% (never crashes multi-symbol scans).
+    """
+    n = len(closes or [])
+    if not n:
+        return []
+    p = dict(params or {})
+    sym = str(p.get("_symbol") or "").strip().upper()
+    if sym == "BTCUSDT" or not rows:
+        return [0.0] * n
+    try:
+        lookback = max(2, min(24, int(p.get("lookback", 6))))
+    except (TypeError, ValueError):
+        lookback = 6
+    try:
+        lag_bars = max(1, min(6, int(p.get("lag_bars", 1))))
+    except (TypeError, ValueError):
+        lag_bars = 1
+
+    tf_raw = str(p.get("_tf") or "").strip().lower()
+    valid_tfs = {name for name, _ in _TF_SECONDS}
+    tf = tf_raw if tf_raw in valid_tfs else _infer_tf_from_rows(rows, default="1h")
+
+    if p.get("_btc_rows") is not None:
+        btc_series = _parse_btc_rows(p.get("_btc_rows"))
+    else:
+        btc_series = _load_btc_series(tf)
+    if not btc_series:
+        return [0.0] * n
+
+    import bisect as _bi
+    btc_ts = [t for t, _ in btc_series]
+    btc_cl = [c for _, c in btc_series]
+    tf_sec = dict(_TF_SECONDS).get(tf, 3600)
+    max_stale_s = max(tf_sec * 4, 3600)
+    out = [0.0] * n
+    covered = 0
+
+    for i in range(min(n, len(rows))):
+        r = rows[i]
+        t_i = _epoch_of(r.get("ts")) if isinstance(r, dict) else None
+        if t_i is None:
+            continue
+        k = _bi.bisect_right(btc_ts, t_i) - 1
+        if k < 0 or (t_i - btc_ts[k]) > max_stale_s:
+            continue
+        covered += 1
+        idx_hi = k - lag_bars
+        idx_lo = k - lag_bars - lookback
+        if i >= lookback and idx_lo >= 0:
+            btc_lo = btc_cl[idx_lo]
+            asset_lo = float(closes[i - lookback])
+            if btc_lo > 0 and asset_lo > 0:
+                btc_ret = btc_cl[idx_hi] / btc_lo - 1.0
+                asset_ret = float(closes[i]) / asset_lo - 1.0
+                out[i] = btc_ret - asset_ret
+    if covered < 0.8 * n:
+        return [0.0] * n
+    return out
+
+
+_BUILTIN_FACTORS: Dict[str, Callable[..., Any]] = {
+    "funding_crowding": funding_crowding,
+    "funding_momentum": funding_momentum,
+    "session_open_drift": session_open_drift,
+    "btc_lead_lag": btc_lead_lag,
+}
 
 
 # ==============================================================================
@@ -658,13 +984,9 @@ def apply_risk_filters(
 # ==============================================================================
 
 def _load_factor_function(name: str) -> Optional[Callable[..., Any]]:
-    """Loads factor function from built-in SIGNALS or AST sandbox plugins."""
-    # D-083：`funding_crowding` 是本模块内建因子（不进 backtest_lib.SIGNALS ——
-    # 那在禁区且无必要）。放这里而不是在 compute_factor_series 里特判，
-    # 是为了让**两处**探测点（`compute_factor_series` 与 `_factor_needs`）
-    # 走同一张表，不会出现「一处认得一处不认得」。
-    if name == "funding_crowding":
-        return funding_crowding
+    """Loads factor function from built-in non-OHLCV factors, SIGNALS, or AST sandbox plugins."""
+    if name in _BUILTIN_FACTORS:
+        return _BUILTIN_FACTORS[name]
     try:
         import backtest_lib
         if name in backtest_lib.SIGNALS:
@@ -683,6 +1005,11 @@ def _load_factor_function(name: str) -> Optional[Callable[..., Any]]:
         pass
 
     return None
+
+
+def get_factor_fn(name: str) -> Optional[Callable[..., Any]]:
+    """Public alias for `_load_factor_function(name)`."""
+    return _load_factor_function(name)
 
 
 # ==============================================================================
@@ -743,26 +1070,11 @@ _NON_COMPONENT_NAMES = frozenset(("combo",)) | frozenset(MULTIFACTOR_TEMPLATES)
 def known_factor_names() -> frozenset:
     """真实**组合组件**因子全集（= `_load_factor_function` 能解析出的一切）。
 
-    契约（单一真源）：本集合必须与 `_load_factor_function` 的两条解析分支
+    契约（单一真源）：本集合必须与 `_load_factor_function` 的解析分支
     **完全等势** —— 即 `factor_exists(n) is True` ⟺ `_load_factor_function(n)`
     可返回可调用的组合组件。任何偏离都会破坏「判真即可加载」不变量。
-
-    `_load_factor_function` 的两条分支：
-      ① `backtest_lib.SIGNALS[name]`         —— 内置模板因子
-      ② `signal_sandbox` 注册表（含 `_v1` 兜底）—— 沙箱自创因子
-
-    2026-09-12 修正（此前只并入了分支②，属**遗漏**）：
-    实测 `backtest_lib.SIGNALS` 的 7 个键里，5 个是 argc==2 的合法组件
-    （momentum / bollinger_breakout / sma_cross / ema_cross / rsi_reversion），
-    经 `compute_factor_series` 传参路径 `fn(closes, f_params)` 全部正常返回
-    与 bar 数等长的信号序列。旧实现把它们判假 → 生成层硬门误杀合法组合
-    （test_alive_template_still_accepted / ADV02 正向对照 实测复现）。
-    排除项仅保留签名/语义确实不合组件契约的 `_NON_COMPONENT_NAMES`。
-
-    注：并入 SIGNALS 后仍需减去 `_NON_COMPONENT_NAMES`——`combo`（argc=6，
-    落 5 参档位传参即崩）与 `factor_combo`（语义自引用）都在这两类来源中。
     """
-    names: set = set()
+    names: set = set(_BUILTIN_FACTORS.keys())
     try:
         import signal_sandbox
         names |= set(signal_sandbox.load_registry().keys())
@@ -775,6 +1087,11 @@ def known_factor_names() -> frozenset:
         pass
     names -= _NON_COMPONENT_NAMES
     return frozenset(names)
+
+
+def available_factors() -> frozenset:
+    """Public alias returning all currently loadable component factor names."""
+    return known_factor_names_cached()
 
 
 _KNOWN_CACHE: Optional[Tuple[str, frozenset]] = None
@@ -951,6 +1268,16 @@ def compute_factor_series(
     co_args = fn.__code__.co_argcount if hasattr(fn, "__code__") else 5
     if co_args == 2:
         res = fn(closes, f_params)
+    elif co_args >= 8:
+        if not rows:
+            raise ValueError(f"Factor '{name}' requires 8-arg flow+aux data, but rows are not provided (D-015 violation)")
+        import backtest_lib
+        import signal_sandbox
+        delta, cvdn = backtest_lib.cvd_features_cached(rows, row_fp=row_fp, aux_fp=aux_fp)
+        if delta is None or cvdn is None:
+            raise ValueError(f"Factor '{name}' requires flow (CVD/taker) data, but dataset lacks flow columns (D-015: never fake zeros)")
+        aux = signal_sandbox.build_aux_arrays(rows, symbol=f_params.get("_symbol"), tf=f_params.get("_tf"))
+        res = fn(closes, highs, lows, volumes, delta, cvdn, f_params, aux)
     elif co_args >= 7:
         if not rows:
             raise ValueError(f"Factor '{name}' requires 7-arg flow (CVD/taker) data, but rows are not provided (D-015 violation)")
@@ -1104,18 +1431,33 @@ def compute_signals(
     # Compute series for each factor
     factor_matrix: List[List[float]] = []
     factor_keys: List[tuple] = []
+    ctx_sym = str(p.get("_symbol") or "").strip().upper()
+    ctx_tf = str(p.get("_tf") or "").strip().lower()
+    ctx_btc_rows = p.get("_btc_rows")
     for f in factors:
         fname = str(f.get("name") or f.get("template") or "")
+        f_call = f
+        if ctx_sym or ctx_tf or ctx_btc_rows is not None:
+            fp_sub = dict(f.get("params") or {})
+            if ctx_sym and "_symbol" not in fp_sub:
+                fp_sub["_symbol"] = ctx_sym
+            if ctx_tf and "_tf" not in fp_sub:
+                fp_sub["_tf"] = ctx_tf
+            if ctx_btc_rows is not None and "_btc_rows" not in fp_sub:
+                fp_sub["_btc_rows"] = ctx_btc_rows
+            f_call = dict(f, params=fp_sub)
         try:
             fp_json = json.dumps(f.get("params") or {}, sort_keys=True, default=str)
         except (TypeError, ValueError):
             fp_json = repr(f.get("params"))
-        fkey = (seq_fp, fname, fp_json)
-        series = _cache_take(_FACTOR_CACHE, fkey)
+        sym_tag = ctx_sym if fname in _BUILTIN_FACTORS else ""
+        tf_tag = ctx_tf if fname == "btc_lead_lag" else ""
+        fkey = (seq_fp, fname, fp_json, sym_tag, tf_tag)
+        series = None if ctx_btc_rows is not None else _cache_take(_FACTOR_CACHE, fkey)
         if series is None:
-            series = compute_factor_series(f, rows, closes, highs, lows, volumes,
+            series = compute_factor_series(f_call, rows, closes, highs, lows, volumes,
                                            row_fp=row_fp, aux_fp=aux_fp)
-            if len(series) == n:
+            if len(series) == n and ctx_btc_rows is None:
                 _cache_store(_FACTOR_CACHE, fkey, series, _FACTOR_CACHE_MAXSIZE)
         if len(series) != n:
             # D-015 诚实失败：长度不符绝不补零/截断对齐（伪造 warmup 信号）
@@ -1130,7 +1472,7 @@ def compute_signals(
     def _norm_series(idx: int) -> List[float]:
         """滚动标准化序列（Tier-2 第二层缓存）：Key 追加 z_window 与 norm_mode。"""
         fkey = factor_keys[idx]
-        nkey = (fkey[0], fkey[1], fkey[2], z_win, norm_mode)
+        nkey = (fkey, z_win, norm_mode)
         vals = _cache_take(_NORM_FACTOR_CACHE, nkey)
         if vals is None:
             series = factor_matrix[idx]

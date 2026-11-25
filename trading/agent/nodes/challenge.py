@@ -26,6 +26,8 @@ from worker import execute
 
 # 反问变体生成预算（防爆炸，每轮最多这么多）
 MAX_VARIANTS = 40
+_MAX_HOLD_BY_TF = {"5m": 144, "15m": 96, "1h": 72, "4h": 36, "1d": 24}
+_BARS_PER_DAY_BY_TF = {"1m": 1440.0, "5m": 288.0, "15m": 96.0, "30m": 48.0, "1h": 24.0, "4h": 6.0, "1d": 1.0}
 
 # D-001/D-003/D-028 宪法双门禁：反问对象与变体落库的统一硬约束（R3：每周至少1笔=52/年）
 TPY_GATE = float(VALIDATE_RULE.get("min_trades_per_year", 52))
@@ -328,6 +330,21 @@ def _separation_aware_variants(base_spec, r, sep):
         variants.append({"template": tpl, "symbol": sym, "tf": tf, "params": p,
                          "rationale": f"低胜率{win_rate:.0%}+高ΔMFE={d_mfe:+.4f}拉大盈亏比"})
 
+    # 现代波段出场变体（D-143）：屏蔽反向噪声脉冲 + 保本护盾 + 时间止损（继承底座SL/TP坐标系不混血）
+    if d_mfe > 0.0 or win_rate < 0.45:
+        p_be1 = dict(base)
+        p_be1["ignore_signal_exit"] = 1
+        p_be1["breakeven_r"] = 1.0
+        variants.append({"template": tpl, "symbol": sym, "tf": tf, "params": p_be1,
+                         "rationale": f"现代出场 ignore_sig+BE=1.0R@{sym}"})
+
+        p_be2 = dict(base)
+        p_be2["ignore_signal_exit"] = 1
+        p_be2["breakeven_r"] = 1.5
+        p_be2["max_hold_bars"] = _MAX_HOLD_BY_TF.get(tf, 72)
+        variants.append({"template": tpl, "symbol": sym, "tf": tf, "params": p_be2,
+                         "rationale": f"现代出场 ignore_sig+BE=1.5R+time@{sym}"})
+
     # 策略D：低胜率 → 收紧入场门槛（score_threshold上调）
     if win_rate < 0.45 and n_total >= 500:
         for d_th in (0.05, 0.10, 0.15):
@@ -336,7 +353,89 @@ def _separation_aware_variants(base_spec, r, sep):
             variants.append({"template": tpl, "symbol": sym, "tf": tf, "params": p,
                              "rationale": f"胜率{win_rate:.0%}偏低收紧入场threshold+{d_th}"})
 
-    return variants[:12]  # 限制变体预算
+    return variants[:14]  # 限制变体预算
+
+
+def _is_short_history(r):
+    """判定候选是否来自短历史标的（<180 天或等效 <4000 根 1h bar）。"""
+    if not isinstance(r, dict):
+        return False
+    hd = r.get("history_days")
+    if hd is not None:
+        try:
+            return float(hd) < 180.0
+        except (TypeError, ValueError):
+            pass
+    tf = str(r.get("tf") or "15m").strip()
+    bpd = _BARS_PER_DAY_BY_TF.get(tf)
+    if bpd is None:
+        ppy = r.get("ppy")
+        try:
+            bpd = float(ppy) / 365.25 if ppy and float(ppy) > 0 else 24.0
+        except (TypeError, ValueError):
+            bpd = 24.0
+    for bk in ("n_bars", "bar_count", "bars"):
+        bv = r.get(bk)
+        if bv is not None:
+            try:
+                bf = float(bv)
+                if bf > 0:
+                    days = bf / bpd
+                    h1_eq = bf * (24.0 / bpd)
+                    return days < 180.0 or h1_eq < 4000.0
+            except (TypeError, ValueError):
+                pass
+    yrs = r.get("years")
+    if yrs is not None:
+        try:
+            yf = float(yrs)
+            if yf > 0:
+                return yf * 365.25 < 180.0
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _select_challenge_candidates(ok, limit=6, max_short_history=2):
+    """D-143 中段漏斗拓宽（3→6）与多标的多样性/短历史限流。
+
+    - 按 population.fitness(r) 降序打分（原位写入 `_score`）；
+    - 第一轮优先取不同 `(symbol, tf)` 对，第二轮每对最多补至 2 条，第三轮耗尽后兜底填满；
+    - 存在全历史（>=180天）合格候选时，短历史标的至多占 `max_short_history` 个槽位。
+    """
+    if not ok or limit <= 0:
+        return []
+    for r in ok:
+        r["_score"] = population.fitness(r)
+    ranked = sorted(ok, key=lambda x: x["_score"], reverse=True)
+    has_full = any(not _is_short_history(r) for r in ranked)
+
+    selected = []
+    picked_ids = set()
+    pair_counts = {}
+    short_count = 0
+
+    for max_per_pair in (1, 2, limit):
+        for r in ranked:
+            if len(selected) >= limit:
+                break
+            rid = id(r)
+            if rid in picked_ids:
+                continue
+            pk = (str(r.get("symbol") or ""), str(r.get("tf") or "15m"))
+            if pair_counts.get(pk, 0) >= max_per_pair:
+                continue
+            is_short = _is_short_history(r)
+            if has_full and is_short and short_count >= max_short_history:
+                continue
+            picked_ids.add(rid)
+            pair_counts[pk] = pair_counts.get(pk, 0) + 1
+            if is_short:
+                short_count += 1
+            selected.append(r)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def run(state, ctx):
@@ -360,10 +459,8 @@ def run(state, ctx):
                 "digest": "无满足三重门禁(TPY>=%.0f,E>=%.2fR,Payoff>=%.2f,factor_combo)候选,跳过反问" % (TPY_GATE, _e_gate(), P_FLOOR),
                 "challenged": 0}
 
-    # 选反问对象：相对排名前列（盈亏比×胜率复合），不超过 3 个，避免每轮预算爆炸
-    for r in ok:
-        r["_score"] = population.fitness(r)
-    candidates = sorted(ok, key=lambda x: x["_score"], reverse=True)[:3]
+    # 选反问对象：相对排名前列（适应度 + (symbol, tf) 多样性 + 短历史限流），上限 6 个
+    candidates = _select_challenge_candidates(ok, limit=6, max_short_history=2)
 
     # 加载本轮分析数据（成败特征分离度）生成方向感知变体
     analysis = read_json(D_EVOLUTION / f"c{cyc:03d}-analysis.json", {})

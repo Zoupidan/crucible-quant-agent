@@ -398,7 +398,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   逐字未动（D-071 的教训：修的是**假设空间**，不是**门槛**）。
             # 回滚点 `audit-2026-09-30-r8-hypothesis-families`，判据
             #   `tests/test_families_axis.py`（20 项，含"三族可分辨"与"预算 3/3/2 守恒"）。
-            "trading/agent/params.py": "02a535282c2593e0b1c857b603e7eb05",
+            # D-143（2026-11-26）：OPTIONAL_BOUNDS 新增 breakeven_r/ignore_signal_exit/max_hold_bars，
+            #   BOUNDS+COMBO_COMPONENTS 接入 funding_momentum/session_open_drift/btc_lead_lag；原阈零改动。
+            "trading/agent/params.py": "e8568c14cda455e250b57dbdca0b5732",
             # D-130d（2026-11-03）重登记：control 的 8 次串行 execute() 合并为一次批量
             #   （≤48 条），按 idx 切片回各候选。对照协议（±15% 扰动 / 6 邻点 / 0.5 判定 /
             #   CONTROL_FITNESS_FLOOR）**逐字未动**；只改"怎么跑"，不改"判什么"。
@@ -466,7 +468,9 @@ class TestKnowledgeNode(unittest.TestCase):
             # D-139（2026-11-23）：worker_pipeline.py 更新为 Binance USDT-M 混合永续池
             #   （Crypto + TradFi）提示词，静态前缀字节稳定性与签名保持不变。
             #   旧值 613d68addc31fc64e0e371f50929c82f。
-            "trading/agent/worker_pipeline.py": "19a8e37216aef9089f0dab53bfba45e5",
+            # D-143（2026-11-26）：AlphaMiner 温度 0.45+非OHLCV目录+worker_hypotheses 落盘，
+            #   ComboArchitect 解锁 4h/factor_consensus/factor_rank 与现代波段出场键；old 19a8e37216aef9089f0dab53bfba45e5。
+            "trading/agent/worker_pipeline.py": "ef1d50110f661c91bb169f3452683c97",
             # D-135-RW（2026-11-13）：终审怀疑 #2 返工——_ATR_DEFAULTS 补 trail_atr=2.0、
             #   删除静态 trail_act 预填（严禁固定百分比短路撮合层动态 1R 缓冲），同批锚。
             # D-135-RW 二次（终审对抗 #3 高危旁路）：部分 ATR 键输入逐键补齐（全缺全注
@@ -477,7 +481,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   （AGENTS.md §9 #18）。锚值 = D-111 修法落地后的实测 md5，双端逐字节一致。
             #   判据 `tests/test_d111_unknown_template_not_fabricated.py`（12 项）+
             #   自检 `tools/_d111_negtest.py`（4/4 处退回都转红）。
-            "trading/agent/backtest_lib.py": "4915fa02aafeea9fdbdc0eef1f9bfaac",  # D-135（2026-11-12）：v5.0 五大支柱
+            # D-143（2026-11-26）：opt-in 现代波段出场 breakeven_r（严格跨柱因果）/ignore_signal_exit/max_hold_bars；
+            #   缺省=0 时逐笔等价；锁定集 :35 与 4 元组返回未动；old 4915fa02aafeea9fdbdc0eef1f9bfaac。
+            "trading/agent/backtest_lib.py": "3fca823ad9508b0a7b2f61974b075cd8",
             # D-116（2026-10-01）：evolve_pop.py 补入——与 D-084/D-111 同一条理由：
             #   本轮合法改了它（三处静默降级显式化），而它此前既无 tag 锚也不在
             #   D-006 锚清单内（AGENTS.md §9 #18「9/20 禁区文件无锚」）。

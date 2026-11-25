@@ -140,6 +140,7 @@ IS_FIELD_NAMES = frozenset(f for f, w in FIELD_WINDOW.items() if w == "is")
 _EXEC_ONLY_KEYS = frozenset({
     "tp", "sl", "trail", "trail_act", "tp_pct", "sl_pct", "trail_pct",
     "sl_atr", "tp_atr", "trail_atr",
+    "breakeven_r", "ignore_signal_exit", "max_hold_bars",
     "confirm_pct", "confirm_max_wait",
     "target_risk_pct", "max_leverage", "min_leverage", "mmr",
     "funding_rate_8h", "_island_probe_mult",
@@ -1189,6 +1190,9 @@ def _simulate(
     tp_atr=None,
     trail_atr=None,
     dataset_ctx=None,
+    breakeven_r=0.0,
+    ignore_signal_exit=0,
+    max_hold_bars=0,
     **kwargs,
 ):
     """sig[i] 基于 close_i；仓位作用于 open_{i+1}→open_{i+2}（次开盘成交）。
@@ -1256,6 +1260,12 @@ def _simulate(
     active_tp_pct = tp_pct
     active_trail_pct = trail_pct
     active_trail_act = trail_act
+    breakeven_r = float(breakeven_r or 0.0)
+    ignore_signal_exit = int(ignore_signal_exit or 0)
+    max_hold_bars = int(max_hold_bars or 0)
+    be_armed = False
+    peak_fav_dist = 0.0
+    active_risk_dist = 0.0
 
     f_fee = float(fee_bps) * 1e-4
     f_slip_base = float(slippage_bps) * 1e-4
@@ -1301,76 +1311,103 @@ def _simulate(
         exit_price = None
 
         if curr_pos != 0 and entry_price is not None:
-            lev = curr_leverage
-            # 维持保证金率 (MMR) 强平逆向距离: (1/lev - mmr)
-            liq_dist = max(0.0001, (1.0 / lev) - mmr)
+            if max_hold_bars > 0 and entry_bar is not None and (i - entry_bar) >= max_hold_bars:
+                exit_triggered = True
+                exit_kind = "time_stop"
+                exit_price = exec_open
+            else:
+                lev = curr_leverage
+                # 维持保证金率 (MMR) 强平逆向距离: (1/lev - mmr)
+                liq_dist = max(0.0001, (1.0 / lev) - mmr)
 
-            if curr_pos == 1:
-                liq_px = entry_price * (1.0 - liq_dist)
-                sl_px = entry_price * (1.0 - active_sl_pct) if (active_sl_pct and active_sl_pct > 0) else None
-                tp_px = entry_price * (1.0 + active_tp_pct) if (active_tp_pct and active_tp_pct > 0) else None
+                if curr_pos == 1:
+                    liq_px = entry_price * (1.0 - liq_dist)
+                    sl_px = entry_price * (1.0 - active_sl_pct) if (active_sl_pct and active_sl_pct > 0) else None
+                    tp_px = entry_price * (1.0 + active_tp_pct) if (active_tp_pct and active_tp_pct > 0) else None
+                    eff_sl_px = sl_px
+                    eff_sl_kind = "sl"
+                    if be_armed and breakeven_r > 0:
+                        be_px = entry_price * (1.0 + 0.0005)
+                        if eff_sl_px is None or be_px > eff_sl_px:
+                            eff_sl_px = be_px
+                            eff_sl_kind = "breakeven"
 
-                # 阶段 A (Phase A): 基于上一柱就位的止损线/移动止损线优先判定 (严禁前视刷新 HWM)
-                if lows[i] <= liq_px:
-                    exit_triggered = True
-                    exit_kind = "liquidation"
-                    exit_price = min(exec_open, liq_px)
-                elif sl_px is not None and lows[i] <= sl_px:
-                    exit_triggered = True
-                    exit_kind = "sl"
-                    exit_price = min(exec_open, sl_px)
-                elif trail_px is not None and lows[i] <= trail_px:
-                    exit_triggered = True
-                    exit_kind = "trail"
-                    exit_price = min(exec_open, trail_px)
-
-                # 阶段 B (Phase B): 仅在阶段 A 未触发时判定止盈与刷新极值 HWM / 单调移动止损
-                if not exit_triggered:
-                    if tp_px is not None and highs[i] >= tp_px:
+                    # 阶段 A (Phase A): 基于上一柱就位的止损线/保本线/移动止损线优先判定 (严禁前视刷新 HWM / be_armed)
+                    if lows[i] <= liq_px:
                         exit_triggered = True
-                        exit_kind = "tp"
-                        exit_price = max(exec_open, tp_px)
-                    else:
-                        extreme_price = max(extreme_price or exec_open, highs[i])
-                        trail_active = (extreme_price >= entry_price * (1.0 + (active_trail_act or 0.0))) if (active_trail_pct and active_trail_pct > 0) else False
-                        if trail_active:
-                            new_trail_px = extreme_price * (1.0 - active_trail_pct)
-                            trail_px = max(trail_px, new_trail_px) if trail_px is not None else new_trail_px
-
-            elif curr_pos == -1:
-                liq_px = entry_price * (1.0 + liq_dist)
-                sl_px = entry_price * (1.0 + active_sl_pct) if (active_sl_pct and active_sl_pct > 0) else None
-                tp_px = entry_price * (1.0 - active_tp_pct) if (active_tp_pct and active_tp_pct > 0) else None
-
-                # 阶段 A (Phase A): 基于上一柱就位的止损线/移动止损线优先判定 (严禁前视刷新 LWM)
-                if highs[i] >= liq_px:
-                    exit_triggered = True
-                    exit_kind = "liquidation"
-                    exit_price = max(exec_open, liq_px)
-                elif sl_px is not None and highs[i] >= sl_px:
-                    exit_triggered = True
-                    exit_kind = "sl"
-                    exit_price = max(exec_open, sl_px)
-                elif trail_px is not None and highs[i] >= trail_px:
-                    exit_triggered = True
-                    exit_kind = "trail"
-                    exit_price = max(exec_open, trail_px)
-
-                # 阶段 B (Phase B): 仅在阶段 A 未触发时判定止盈与刷新极值 LWM / 单调移动止损
-                if not exit_triggered:
-                    if tp_px is not None and lows[i] <= tp_px:
+                        exit_kind = "liquidation"
+                        exit_price = min(exec_open, liq_px)
+                    elif eff_sl_px is not None and lows[i] <= eff_sl_px:
                         exit_triggered = True
-                        exit_kind = "tp"
-                        exit_price = min(exec_open, tp_px)
-                    else:
-                        extreme_price = min(extreme_price or exec_open, lows[i])
-                        trail_active = (extreme_price <= entry_price * (1.0 - (active_trail_act or 0.0))) if (active_trail_pct and active_trail_pct > 0) else False
-                        if trail_active:
-                            new_trail_px = extreme_price * (1.0 + active_trail_pct)
-                            trail_px = min(trail_px, new_trail_px) if trail_px is not None else new_trail_px
+                        exit_kind = eff_sl_kind
+                        exit_price = min(exec_open, eff_sl_px)
+                    elif trail_px is not None and lows[i] <= trail_px:
+                        exit_triggered = True
+                        exit_kind = "trail"
+                        exit_price = min(exec_open, trail_px)
 
-            trade_high_extreme = max(trade_high_extreme if trade_high_extreme is not None else exec_open, highs[i])
-            trade_low_extreme = min(trade_low_extreme if trade_low_extreme is not None else exec_open, lows[i])
+                    # 阶段 B (Phase B): 仅在阶段 A 未触发时判定止盈与刷新极值 HWM / 单调移动止损 / be_armed
+                    if not exit_triggered:
+                        if tp_px is not None and highs[i] >= tp_px:
+                            exit_triggered = True
+                            exit_kind = "tp"
+                            exit_price = max(exec_open, tp_px)
+                        else:
+                            extreme_price = max(extreme_price or exec_open, highs[i])
+                            trail_active = (extreme_price >= entry_price * (1.0 + (active_trail_act or 0.0))) if (active_trail_pct and active_trail_pct > 0) else False
+                            if trail_active:
+                                new_trail_px = extreme_price * (1.0 - active_trail_pct)
+                                trail_px = max(trail_px, new_trail_px) if trail_px is not None else new_trail_px
+                            if breakeven_r > 0 and active_risk_dist > 0:
+                                peak_fav_dist = max(peak_fav_dist, highs[i] - entry_price)
+                                if peak_fav_dist >= breakeven_r * active_risk_dist:
+                                    be_armed = True
+
+                elif curr_pos == -1:
+                    liq_px = entry_price * (1.0 + liq_dist)
+                    sl_px = entry_price * (1.0 + active_sl_pct) if (active_sl_pct and active_sl_pct > 0) else None
+                    tp_px = entry_price * (1.0 - active_tp_pct) if (active_tp_pct and active_tp_pct > 0) else None
+                    eff_sl_px = sl_px
+                    eff_sl_kind = "sl"
+                    if be_armed and breakeven_r > 0:
+                        be_px = entry_price * (1.0 - 0.0005)
+                        if eff_sl_px is None or be_px < eff_sl_px:
+                            eff_sl_px = be_px
+                            eff_sl_kind = "breakeven"
+
+                    # 阶段 A (Phase A): 基于上一柱就位的止损线/保本线/移动止损线优先判定 (严禁前视刷新 LWM / be_armed)
+                    if highs[i] >= liq_px:
+                        exit_triggered = True
+                        exit_kind = "liquidation"
+                        exit_price = max(exec_open, liq_px)
+                    elif eff_sl_px is not None and highs[i] >= eff_sl_px:
+                        exit_triggered = True
+                        exit_kind = eff_sl_kind
+                        exit_price = max(exec_open, eff_sl_px)
+                    elif trail_px is not None and highs[i] >= trail_px:
+                        exit_triggered = True
+                        exit_kind = "trail"
+                        exit_price = max(exec_open, trail_px)
+
+                    # 阶段 B (Phase B): 仅在阶段 A 未触发时判定止盈与刷新极值 LWM / 单调移动止损 / be_armed
+                    if not exit_triggered:
+                        if tp_px is not None and lows[i] <= tp_px:
+                            exit_triggered = True
+                            exit_kind = "tp"
+                            exit_price = min(exec_open, tp_px)
+                        else:
+                            extreme_price = min(extreme_price or exec_open, lows[i])
+                            trail_active = (extreme_price <= entry_price * (1.0 - (active_trail_act or 0.0))) if (active_trail_pct and active_trail_pct > 0) else False
+                            if trail_active:
+                                new_trail_px = extreme_price * (1.0 + active_trail_pct)
+                                trail_px = min(trail_px, new_trail_px) if trail_px is not None else new_trail_px
+                            if breakeven_r > 0 and active_risk_dist > 0:
+                                peak_fav_dist = max(peak_fav_dist, entry_price - lows[i])
+                                if peak_fav_dist >= breakeven_r * active_risk_dist:
+                                    be_armed = True
+
+                trade_high_extreme = max(trade_high_extreme if trade_high_extreme is not None else exec_open, highs[i])
+                trade_low_extreme = min(trade_low_extreme if trade_low_extreme is not None else exec_open, lows[i])
 
         # 2. 确定目标持仓与名义杠杆（v5.0 §2.1.2：有状态状态机 + 同向重入锁）
         # 原始脉冲归零或反向 ⇒ 解除同向重入锁。陷阱 6：止损后因子条件（如 rsi<30）
@@ -1379,11 +1416,13 @@ def _simulate(
             locked_dir = 0
 
         if exit_triggered:
-            # 本 bar 盘中触发 TP/SL/Trail/强平：已平仓归零，锁定刚退出的方向
+            # 本 bar 盘中触发 TP/SL/Trail/BE/TimeStop/强平：已平仓归零，锁定刚退出的方向
             locked_dir = curr_pos
             next_pos = 0
         elif curr_pos != 0:
-            if target_sig == -curr_pos:
+            if ignore_signal_exit:
+                next_pos = curr_pos          # 屏蔽反向/归零脉冲出场，只由 SL/BE/Trail/TP/时间止损控制
+            elif target_sig == -curr_pos:
                 next_pos = target_sig        # 明确反向脉冲 ⇒ 下一根开盘反手
             elif hold_mode:
                 next_pos = curr_pos          # 持仓由撮合层维持，出场只由出场几何决定（D-026）
@@ -1406,6 +1445,7 @@ def _simulate(
             active_sl_pct = (sl_atr * rel_atr) if (sl_atr and sl_atr > 0 and rel_atr > 0) else sl_pct
             active_tp_pct = (tp_atr * rel_atr) if (tp_atr and tp_atr > 0 and rel_atr > 0) else tp_pct
             active_trail_pct = (trail_atr * rel_atr) if (trail_atr and trail_atr > 0 and rel_atr > 0) else trail_pct
+            active_risk_dist = (float(active_sl_pct) * exec_open) if (active_sl_pct and active_sl_pct > 0 and exec_open > 0) else 0.0
             # 陷阱 4：trail < sl 且 trail_act 缺省 0.0 时，建仓首根浮盈 0 就激活追踪，
             # 把初始止损架空成高频假止损 ⇒ 强制 +1R（或 0.8%）浮盈缓冲后才启动移动止损。
             if active_trail_pct and active_trail_pct > 0 and not (trail_act and trail_act > 0):
@@ -1510,6 +1550,10 @@ def _simulate(
 
             entry_bar, entry_price, extreme_price = None, None, None
             trail_px = None
+            be_armed = False
+            peak_fav_dist = 0.0
+            if next_pos == 0:
+                active_risk_dist = 0.0
             trade_high_extreme, trade_low_extreme = None, None
             trade_entry_fee = 0.0
             trade_entry_slip = 0.0
@@ -1521,6 +1565,8 @@ def _simulate(
             extreme_price = exec_open
             curr_leverage = active_leverage
             trail_px = None
+            be_armed = False
+            peak_fav_dist = 0.0
             trade_high_extreme = highs[i]
             trade_low_extreme = lows[i]
             trade_entry_fee = next_leverage * f_fee
@@ -2167,7 +2213,7 @@ def exit_ledger(rows, trades, lo, hi, mid_band=None, opens=None):
     if not led:
         return {"ledger": [], "by_kind": {}, "fake_break": {}}
     by_kind = {}
-    for k in ("tp", "sl", "trail", "signal"):
+    for k in ("tp", "sl", "trail", "breakeven", "time_stop", "signal"):
         grp = [x for x in led if x["kind"] == k]
         if not grp:
             continue
@@ -2315,6 +2361,10 @@ def run_backtest(
     sl_atr = float(params_dict.get("sl_atr") or 0.0) or None
     tp_atr = float(params_dict.get("tp_atr") or 0.0) or None
     trail_atr = float(params_dict.get("trail_atr") or 0.0) or None
+    # D-143 现代波段出场（全缺省为 0，100% 向后兼容）
+    breakeven_r = float(params_dict.get("breakeven_r") or 0.0)
+    ignore_signal_exit = int(params_dict.get("ignore_signal_exit") or 0)
+    max_hold_bars = int(params_dict.get("max_hold_bars") or 0)
 
     target_risk_pct = float(
         params_dict.get("target_risk_pct")
@@ -2386,6 +2436,9 @@ def run_backtest(
         tp_atr=tp_atr,
         trail_atr=trail_atr,
         dataset_ctx=_ctx,
+        breakeven_r=breakeven_r,
+        ignore_signal_exit=ignore_signal_exit,
+        max_hold_bars=max_hold_bars,
     )
     eq, rets, trades, bh_rets = _sim
     pos_trace = _sim.pos_trace
@@ -2438,6 +2491,9 @@ def run_backtest(
                 tp_atr=tp_atr,
                 trail_atr=trail_atr,
                 dataset_ctx=_ctx,
+                breakeven_r=breakeven_r,
+                ignore_signal_exit=ignore_signal_exit,
+                max_hold_bars=max_hold_bars,
             )
             eq, rets, trades, bh_rets = _sim
             pos_trace = _sim.pos_trace
@@ -2641,6 +2697,9 @@ def walk_forward(rows, spec, folds=WF_FOLDS, **kwargs):
     sl_atr = float(params_dict.get("sl_atr") or 0.0) or None
     tp_atr = float(params_dict.get("tp_atr") or 0.0) or None
     trail_atr = float(params_dict.get("trail_atr") or 0.0) or None
+    breakeven_r = float(params_dict.get("breakeven_r") or 0.0)
+    ignore_signal_exit = int(params_dict.get("ignore_signal_exit") or 0)
+    max_hold_bars = int(params_dict.get("max_hold_bars") or 0)
 
     target_risk_pct = float(
         params_dict.get("target_risk_pct")
@@ -2685,6 +2744,9 @@ def walk_forward(rows, spec, folds=WF_FOLDS, **kwargs):
         tp_atr=tp_atr,
         trail_atr=trail_atr,
         dataset_ctx=_ctx,
+        breakeven_r=breakeven_r,
+        ignore_signal_exit=ignore_signal_exit,
+        max_hold_bars=max_hold_bars,
     )
     crypto = str(spec.get("symbol", "")).upper().endswith("USDT")
     ppy = _ctx["ppy"] if crypto else _ctx["ppy_stock"]
@@ -2768,12 +2830,17 @@ def exit_review(rows, trades, lo, hi, win=12, arrays=None):
         return {}
     post_rets = [r["post_ret"] for r in all_exits]
     best_rin = [r["best_rin"] for r in all_exits]
+    _kinds = {k: sum(1 for r in all_exits if r["kind"] == k) for k in ("signal", "tp", "sl", "trail")}
+    for _extra_k in ("breakeven", "time_stop"):
+        _cnt = sum(1 for r in all_exits if r["kind"] == _extra_k)
+        if _cnt > 0:
+            _kinds[_extra_k] = _cnt
     out = {
         "n": len(all_exits),
         "post_ret_avg": round(sum(post_rets) / len(post_rets), 4),
         "post_ret_pos_ratio": round(sum(1 for x in post_rets if x > 0) / len(post_rets), 3),
         "best_rin_avg": round(sum(best_rin) / len(best_rin), 4),
-        "kinds": {k: sum(1 for r in all_exits if r["kind"] == k) for k in ("signal", "tp", "sl", "trail")},
+        "kinds": _kinds,
     }
     if sl_exits:
         out["sl_reversal_rate"] = round(sum(1 for r in sl_exits if r.get("reversal")) / len(sl_exits), 3)
@@ -2941,6 +3008,9 @@ def cpcv_evaluate(
     sl_atr = float(params_dict.get("sl_atr") or 0.0) or None
     tp_atr = float(params_dict.get("tp_atr") or 0.0) or None
     trail_atr = float(params_dict.get("trail_atr") or 0.0) or None
+    breakeven_r = float(params_dict.get("breakeven_r") or 0.0)
+    ignore_signal_exit = int(params_dict.get("ignore_signal_exit") or 0)
+    max_hold_bars = int(params_dict.get("max_hold_bars") or 0)
 
     # setdefault：调用方显式传入的同名 kwargs 优先（保持既有覆盖语义，不产生重复关键字）
     _sim_kw = dict(kwargs)
@@ -2950,6 +3020,9 @@ def cpcv_evaluate(
     _sim_kw.setdefault("tp_atr", tp_atr)
     _sim_kw.setdefault("trail_atr", trail_atr)
     _sim_kw.setdefault("dataset_ctx", _ctx)
+    _sim_kw.setdefault("breakeven_r", breakeven_r)
+    _sim_kw.setdefault("ignore_signal_exit", ignore_signal_exit)
+    _sim_kw.setdefault("max_hold_bars", max_hold_bars)
     eq, rets, trades, _ = _simulate(
         search_rows,
         sig,

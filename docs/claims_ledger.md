@@ -2394,3 +2394,15 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：agent/nodes/analyze.py:498#03d20730，agent/llm.py:725#d77dfde1，agent/llm.py:767#1f12ef14，agent/llm.py:677#c397d0d2，agent/nodes/strategy.py:2139#fb871958，agent/nodes/strategy.py:1362#0f10abec，agent/nodes/strategy.py:1398#a07bc228，agent/nodes/strategy.py:1399#bd1ec500，agent/nodes/strategy.py:1479#1ee0bea1，agent/nodes/strategy.py:1586#9dd4a27a，agent/nodes/strategy.py:1661#898d28ba，agent/nodes/strategy.py:2652#074b53e2，agent/nodes/strategy.py:1132#9e3a6f25，agent/nodes/strategy.py:1147#82203c93，agent/nodes/strategy.py:1146#a3aa77f2，agent/nodes/strategy.py:1373#aa2dc6a6，trading/tests/test_knowledge.py:482#19d1e323，trading/agent/state.py:60#d76f9efa
 - **链**：38dacecc8b32
+
+---
+
+### C-2026-11-26-01
+- **结论**：D-143 系统性卡点审计与三浪深度治疗（Wave 1A learn 停造垃圾卡+外部研究简报+多周期/每族上限选择面+knowledge 增量索引；Wave 1B backtest_lib 现代波段出场 breakeven_r/ignore_signal_exit/max_hold_bars+challenge 中段漏斗 3→6 且短历史≤2+strategy 接线；Wave 2 3 个严格因果非 K 线内置因子+sandbox aux 污点分析+worker_pipeline 解锁 4h/全多因子族与假设收集）修改上述核心模块与 test_knowledge.py D-006 双锚，同步产出 docs/SYSTEMIC_BOTTLENECK_AUDIT_20261126.md，并按 D-119 对齐发生位移的既有锚点。
+- **类型**：事实
+- **四关**：① 消费方——已过（核验 `test_factor_eval_wiring.py`、`test_d142`、`test_knowledge.py` 与 `stats.py`/`worker.py` 全链路消费方；并修复 `_candidate_factor_pool` 选择面绕过及 `test_d142` 缓存污染）；② 普查——已过（对照 VPS 实盘 603,655 笔成交、3,251 张知识卡片与全量 `unittest discover` 1,655 项基线）；③ 数据有效性——已过（实查 VPS `/home/ubuntu/trading/data/funding` 缺失与 `procurement.need=False` 下每轮 4 张同源卡日志）；④ 测试即规格——已过（新增 3 组 D-143 单测并对齐 `chain_of` 与 D-006 双锚校验）。
+- **证据**：docs/SYSTEMIC_BOTTLENECK_AUDIT_20261126.md 与全仓 1,655 项单测及 D-143 三组专项单测；同步登记本次改动位移的 28 个既有指纹现址。
+- **反证搜索**：若实盘开启后 `funding/*.csv` 仍未回填、或 `llm.chat_search` 在服务端鉴权失败导致外部研究简报持续降级、或现代出场仍未能提升终审 Payoff ≥ 1.50，则线上转化无效 —— 待 VPS 回填资金费率、授信重启后以实机日志验证。
+- **状态**：生效中
+- **锚点**：agent/nodes/strategy.py:2344#fb871958，agent/nodes/strategy.py:1509#0f10abec，agent/nodes/strategy.py:1545#a07bc228，agent/nodes/strategy.py:1546#bd1ec500，agent/nodes/strategy.py:1626#1ee0bea1，agent/nodes/strategy.py:1791#9dd4a27a，agent/nodes/strategy.py:1866#898d28ba，agent/nodes/strategy.py:2961#074b53e2，agent/nodes/strategy.py:1271#9e3a6f25，agent/nodes/strategy.py:1286#82203c93，agent/nodes/strategy.py:1285#a3aa77f2，trading/agent/nodes/strategy.py:610#f558fde3，agent/nodes/strategy.py:1520#aa2dc6a6，agent/nodes/strategy.py:292#cf0ec280，agent/nodes/learn.py:894#e8e9a2b6，agent/nodes/learn.py:1151#127b0e70，agent/nodes/learn.py:845#13fdf82a，agent/factor_eval.py:741#9a23b338，agent/factor_combo.py:1200#6270aba8，trading/agent/factor_combo.py:726#94de4f97，agent/backtest_lib.py:2347#cd38530e，agent/backtest_lib.py:699#6b9a263d，agent/backtest_lib.py:1048#5607708c，agent/backtest_lib.py:1017#ea10fd71，agent/backtest_lib.py:1002#6138a3fb，agent/backtest_lib.py:2330#22572e19，agent/backtest_lib.py:2854#df987227，trading/tests/test_knowledge.py:491#19d1e323
+- **链**：45e3aa737a2c

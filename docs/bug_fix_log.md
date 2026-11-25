@@ -7129,3 +7129,20 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
   - VPS 备份目录：`/home/ubuntu/trading/backups/superagent_ceo_worker_predeploy_20261119/`（含 `MANIFEST.sha1`）；保持停机从备份还原或 `git revert` 对应提交即可。
 - **风险标注**：本次全部为离线全隔离验证，实机效应需待恢复 LLM 订阅开机后观测 `ceo_review`、`self_improve` 与 `zone_proposals.json` 实际流转。
 
+---
+
+## [2026-11-26] D-143 系统性卡点审计与三浪深度治疗（出场 / 非 K 线数据 / 知识库 / Worker / 中段漏斗）
+
+- **现象（VPS `c17990..c18041` 实盘取证）**：
+  1. D-142 扩开 `1h`/`4h` 与三模板后，`1h`/`4h` 回测正 OOS 率已达 `37.6%` / `31.3%`，但终审 81 笔全拒、`relax_ladder` 在 `cycle=18037` 再次触达 `level=6 (terminal=True)`（`DSR p99=2.8390`）。
+  2. 对 603,655 笔真实成交拆解：`signal`（反向脉冲过早平仓）占 42.2%（均值 `+0.751%`），`sl` 占 39.9%（均值 `-2.668%`），且 390,325 笔亏损单中 76,990 笔（19.7%）曾获 `MFE >= +1.5%` 后无保本保护被打穿止损。
+  3. `/home/ubuntu/trading/data/funding` 在 VPS 上不存在（`funding_crowding` 从未可用）；`signal_sandbox` 仅允许 6 个单资产数组；`learn.py` 在 CEO `need=False` 仍每小时造 4 张老指标卡且 `knowledge.py` 全量编译 3,251 张卡耗时 43–66s，`factor_eval` 锁死 BTC 15m 25 席且复用率仅 1.5%；`worker_pipeline` 锁死 `factor_combo`+低温度不准发散假设；`challenge` `[:3]` 强截断且被短历史 TradFi 挤占。
+- **根因**：上述五大结构性卡点并非单一门禁松紧问题，详见证据文档 [`docs/SYSTEMIC_BOTTLENECK_AUDIT_20261126.md`](SYSTEMIC_BOTTLENECK_AUDIT_20261126.md)。
+- **修法（严守纯标准库、严格 LF、绝不放松任何终审底线）**：
+  1. **Wave 1A（[`learn.py`](../trading/agent/nodes/learn.py), [`knowledge.py`](../trading/agent/nodes/knowledge.py), [`factor_eval.py`](../trading/agent/factor_eval.py)）**：`procurement.need=False` 时停止造卡并转入多周期存量消化（`1h/4h/15m`）+ `llm.chat_search` 外部研究简报（6h 节流，fail-visible）+ 排空 `worker_hypotheses.json`；`ACTIVE_MAX_FACTORS` 扩为 48 并加 `ACTIVE_MAX_PER_FAMILY=6`；`knowledge.py` 改为基于 `(mtime_ns, size)` 的增量索引 `_entries_index.json` 编译精炼研究简报。
+  2. **Wave 1B（[`backtest_lib.py`](../trading/agent/backtest_lib.py), [`params.py`](../trading/agent/params.py), [`strategy.py`](../trading/agent/nodes/strategy.py), [`challenge.py`](../trading/agent/nodes/challenge.py)）**：`backtest_lib` 新增 opt-in `breakeven_r`（当根收盘后武装、下根 `+5 bps` 保本止损，严格无前视）、`ignore_signal_exit`、`max_hold_bars`（`"time_stop"`），缺省值保持逐笔一致且锁定集 `:35` 与 4 元组返回未动；`strategy` 接线现代波段出场与 `research_briefs.json`；`challenge` 扩容至 `[:6]`、按 `(symbol, tf)` 多样化并限制短历史标的 `<=2`。
+  3. **Wave 2（[`factor_combo.py`](../trading/agent/factor_combo.py), [`signal_sandbox.py`](../trading/agent/signal_sandbox.py), [`worker_pipeline.py`](../trading/agent/worker_pipeline.py), [`params.py`](../trading/agent/params.py)）**：新增 3 个严格因果非 K 线内置因子（`funding_momentum`、`session_open_drift`、`btc_lead_lag`）；`signal_sandbox` 支持可选第 8 参 `aux` 并在 AST 污点分析与前缀截断中封死前视；`worker_pipeline` 解锁 `4h`/`factor_consensus`/`factor_rank`/现代出场与 `AlphaMiner` `temperature=0.45` + `worker_hypotheses.json` 落盘。
+  4. **D-006 双锚同步与测试收口**：更新 [`trading/tests/test_knowledge.py`](../trading/tests/test_knowledge.py) 中 `params.py` / `worker_pipeline.py` / `backtest_lib.py` MD5；修复 `test_d142` 跨测 `factor_combo.invalidate_known_cache()` 清理；新增 `test_d143_learn_knowledge_rehab.py`、`test_d143_exit_and_funnel.py`、`test_d143_non_ohlcv_and_workers.py`。
+- **回滚点**：
+  - 本地 Git 标签：`pre-d143-deep-treatment-20261126`
+  - VPS 备份目录：`/home/ubuntu/backup_d143_20261126/`（含全部核心 `.py` 与 `state/relax_state.json`）

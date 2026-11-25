@@ -7,8 +7,9 @@
 4. 兼容 D-012 自创因子插件通道 (new_signal) 经沙箱三道门注册。
 """
 import config
-from config import (CRYPTO_TFS, D_EVOLUTION, D_KNOWLEDGE_ENTRIES, D_STRATEGIES, KEEP_LESSONS,
-                    FROZEN_TEMPLATES)
+from config import (CRYPTO_TFS, D_EVOLUTION, D_KNOWLEDGE, D_KNOWLEDGE_ENTRIES, D_STRATEGIES,
+                    KEEP_LESSONS, FROZEN_TEMPLATES)
+_INIT_D_KNOWLEDGE = D_KNOWLEDGE
 import hashlib
 import json
 import logging
@@ -169,7 +170,14 @@ def spec_key(s: Dict[str, Any]) -> Tuple:
         # D-091：键必须含**族名**（否则 factor_rank/factor_combo 会互相挤掉）；cq 三族统一入键。
         # v5.0 §2.2.2（陷阱#3）：ATR/追踪激活/入场确认六新键必须入键，否则仅 sl_atr 不同的两候选被判语义重复。
         cq = round(float(p.get("consensus_q", 0.5)), 4)
-        _ext = tuple(round(float(p.get(k, 0.0) or 0.0), 4) for k in ("sl_atr", "tp_atr", "trail_atr", "trail_act", "confirm_pct", "confirm_max_wait"))
+        _ext = tuple(
+            round(float(p.get(k, 0.0) or 0.0), 4)
+            for k in (
+                "sl_atr", "tp_atr", "trail_atr", "trail_act",
+                "confirm_pct", "confirm_max_wait",
+                "breakeven_r", "ignore_signal_exit", "max_hold_bars",
+            )
+        )
         return (tpl, sym, tf, tuple(f_tuples), method, th, gate, sl, tp, trail, cq, _ext)
     try:
         ps = tuple(sorted((k, round(float(v), 10)) for k, v in p.items()))
@@ -866,6 +874,71 @@ _FALLBACK_FACTOR_POOL = [
     "cvd_squeeze_ignition_v1", "alpha101_012_v1", "alpha101_053_v1",
 ]
 
+_STRUCTURAL_BUILTIN_FACTORS: Tuple[str, ...] = (
+    "funding_crowding", "funding_momentum", "session_open_drift", "btc_lead_lag",
+)
+_MAX_HOLD_BY_TF: Dict[str, int] = {"5m": 144, "15m": 96, "1h": 72, "4h": 36, "1d": 24}
+_BREAKEVEN_R_BAND: Tuple[float, ...] = (1.0, 1.2, 1.5)
+
+
+def _resolve_knowledge_dir() -> Path:
+    if D_KNOWLEDGE != _INIT_D_KNOWLEDGE:
+        return D_KNOWLEDGE
+    return getattr(config, "D_KNOWLEDGE", D_KNOWLEDGE)
+
+
+def _research_briefs_digest(top: int = 3) -> str:
+    """D-143：读取 knowledge/research_briefs.json 前 top 条假设，注入策略探索提示词。"""
+    try:
+        path = _resolve_knowledge_dir() / "research_briefs.json"
+        if not path.exists():
+            return ""
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        return _degrade("research_briefs_read", e, "empty", "")
+    if isinstance(raw, dict):
+        items = None
+        for k in ("briefs", "hypotheses", "items", "entries"):
+            if isinstance(raw.get(k), list):
+                items = raw[k]
+                break
+        if items is None:
+            items = [raw] if raw else []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return ""
+    lines: List[str] = []
+    for item in items[:max(1, top)]:
+        if isinstance(item, str):
+            txt = item.strip()
+            if txt:
+                lines.append(f"- [研究简报] {txt[:180]}")
+            continue
+        if not isinstance(item, dict):
+            continue
+        title = str(
+            item.get("hypothesis") or item.get("title") or item.get("idea")
+            or item.get("thesis") or item.get("name") or item.get("summary") or ""
+        ).strip()
+        summary = str(item.get("summary") or item.get("rationale") or item.get("mechanism") or "").strip()
+        factors = item.get("factors") or item.get("suggested_factors") or []
+        tf_hint = str(item.get("tf") or "").strip()
+        parts: List[str] = []
+        if title:
+            parts.append(title[:100])
+        if summary and summary != title:
+            parts.append(summary[:100])
+        if isinstance(factors, list) and factors:
+            parts.append("因子=" + "+".join(str(x) for x in factors[:4]))
+        if tf_hint:
+            parts.append(f"周期={tf_hint}")
+        if parts:
+            lines.append("- [研究简报] " + " | ".join(parts)[:200])
+    if not lines:
+        return ""
+    return "【🔬 外部研究简报（优先转化为多因子/波段假设）】\n" + "\n".join(lines)
+
 
 # ── 组合/存活期修复（2026-09-16）：第一梯队 + 失败案例复用 ──────────────────
 # 动机（生产实测）：
@@ -1377,6 +1450,14 @@ def _candidate_factor_pool() -> List[str]:
                     pool.append(k)
         except Exception as e:
             _degrade("registry_fallback", e, "pool_stays_empty")
+        for sf in _STRUCTURAL_BUILTIN_FACTORS:
+            if sf in pool or ceo_controls.is_paused(sf):
+                continue
+            try:
+                if factor_combo.factor_exists(sf):
+                    pool.append(sf)
+            except Exception as e:  # noqa: BLE001
+                _degrade("structural_factor_pool", e, "skip_structural_factor", factor=sf)
     for f in _FALLBACK_FACTOR_POOL:
         if f not in pool and not ceo_controls.is_paused(f):
             pool.append(f)
@@ -1673,6 +1754,11 @@ def _steer_consensus_15m(
             _exit_params["sl"] = _ex[0]
             _exit_params["tp"] = _ex[1]
             _exit_params["trail"] = _pick_trail(_ex[0], i, _ex[1])
+        # D-143: 现代波段出场（屏蔽反向噪声脉冲 + 保本护盾 + 周期缩放时间止损）与纯ATR/固定出场交替并存
+        if (i + _cyc_parity) % 2 == 1:
+            _exit_params["ignore_signal_exit"] = 1
+            _exit_params["breakeven_r"] = _BREAKEVEN_R_BAND[(i // 2) % len(_BREAKEVEN_R_BAND)]
+            _exit_params["max_hold_bars"] = _MAX_HOLD_BY_TF.get(tf, 72)
 
         _score_th = 0.50 if tpl == "factor_rank" else 0.65
         _params: Dict[str, Any] = {
@@ -2460,7 +2546,14 @@ _R1_STEER_NOTE_STATIC = (
 def _strategy_epoch_snapshot(state: Dict[str, Any], cyc: int) -> Dict[str, Any]:
     """按 epoch = cycle // 10 冻结半静态治理快照，供 strategy.run 与 worker_pipeline 共用。"""
     epoch = int(cyc or 1) // 10
-    key = (epoch, str(D_EVOLUTION), str(getattr(config, "D_STATE", "")), str(D_KNOWLEDGE_ENTRIES))
+    _dk = _resolve_knowledge_dir()
+    _rb_path = _dk / "research_briefs.json"
+    try:
+        _rb_mtime = _rb_path.stat().st_mtime_ns if _rb_path.exists() else None
+    except OSError:
+        _rb_mtime = None
+    key = (epoch, str(D_EVOLUTION), str(getattr(config, "D_STATE", "")),
+           str(D_KNOWLEDGE_ENTRIES), str(_dk), _rb_mtime)
     snap = _STRATEGY_EPOCH_CACHE.get(key)
     if snap is not None:
         return snap
@@ -2470,6 +2563,7 @@ def _strategy_epoch_snapshot(state: Dict[str, Any], cyc: int) -> Dict[str, Any]:
     reject_digest = _structure_reject_digest(state)
     pass_digest = _tried_pass_digest(state)
     audit_digest = _audit_directives_digest()
+    research_briefs = _research_briefs_digest(top=3)
     try:
         ceo_paused = _sorted_paused_digest(ceo_controls.paused_digest())
     except Exception as e:  # noqa: BLE001
@@ -2526,6 +2620,8 @@ def _strategy_epoch_snapshot(state: Dict[str, Any], cyc: int) -> Dict[str, Any]:
         distilled_rules = (distilled_rules + "\n\n" + combo_ctx) if distilled_rules else combo_ctx
     if ceo_block:
         distilled_rules = (distilled_rules + "\n\n" + ceo_block) if distilled_rules else ceo_block
+    if research_briefs:
+        distilled_rules = (distilled_rules + "\n\n" + research_briefs) if distilled_rules else research_briefs
     distilled_rules = (distilled_rules + "\n\n" + _R1_STEER_NOTE_STATIC) if distilled_rules else _R1_STEER_NOTE_STATIC
 
     cvd_warn = ""
@@ -2543,6 +2639,7 @@ def _strategy_epoch_snapshot(state: Dict[str, Any], cyc: int) -> Dict[str, Any]:
         "reject_digest": reject_digest,
         "pass_digest": pass_digest,
         "audit_digest": audit_digest,
+        "research_briefs": research_briefs,
         "ceo_paused": ceo_paused,
         "ceo_notes": ceo_notes,
         "factor_meta_summary_note": factor_meta_summary_note,
@@ -2717,6 +2814,8 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         epoch_sections.append(
             f"【📋 审计层指令（每日审计 CEO 下达的方向，优先落实）】\n{snap['audit_digest']}"
         )
+    if snap.get("research_briefs"):
+        epoch_sections.append(snap["research_briefs"])
     if snap["ceo_paused"]:
         epoch_sections.append(
             f"【🚫 CEO 暂停名单（以下因子/模板已暂停，禁止出现在提案中）】\n{snap['ceo_paused']}"

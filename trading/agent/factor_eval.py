@@ -38,6 +38,7 @@ import bisect
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -759,7 +760,8 @@ def evaluate_factor_pool(
 
 ACTIVE_IC_THRESHOLD = 0.005       # 与历史 factor_eval.json 的 governance 一致
 ACTIVE_CORR_THRESHOLD = 0.85      # 与历史 governance 一致
-ACTIVE_MAX_FACTORS = 25           # 与 ceo_controls.max_active_factors 一致
+ACTIVE_MAX_FACTORS = 48           # D-143: 25 -> 48，配合每族上限释放多族覆盖
+ACTIVE_MAX_PER_FAMILY = 6         # D-143: 单一指标族上限，防止单族垄断活跃面
 CORR_WINDOW_BARS = 20000          # 相关性重算窗口（内存上限，与注册表规模无关）
 TOP_K_FOR_CORR = 60               # 只对 |IC| 前 K 名做相关性去冗余
 # 结构冗余/冲突判据的最小共激活样本量：低于此值一致率不可靠（1~3 次共激活算出
@@ -830,12 +832,61 @@ def signal_ic_ir(signals: Sequence[int], rows: List[Dict[str, Any]],
             "ic_chunks": len(ics)}
 
 
-def _signal_of(name: str, rows, closes, highs, lows, vols):
+def infer_factor_family(item: Any, registry: Optional[Dict[str, Any]] = None) -> str:
+    """Infer normalized indicator family from entry/registry metadata or name prefix."""
+    fid = ""
+    if isinstance(item, dict):
+        fam = str(item.get("family") or "").strip()
+        if fam:
+            return fam.lower()
+        fid = str(item.get("factor") or item.get("name") or "").strip()
+    else:
+        fid = str(item or "").strip()
+    base = fid.split("@", 1)[0].strip()
+    if registry and isinstance(registry, dict):
+        meta = registry.get(base)
+        if isinstance(meta, dict) and str(meta.get("family") or "").strip():
+            return str(meta["family"]).strip().lower()
+    norm = re.sub(r"_v\d+.*$", "", base.lower())
+    prefix = norm.split("_", 1)[0].strip()
+    return prefix or base.lower() or "unknown"
+
+
+def cap_active_factors_diverse(
+    items: Sequence[Dict[str, Any]],
+    max_total: int = ACTIVE_MAX_FACTORS,
+    max_per_family: int = ACTIVE_MAX_PER_FAMILY,
+    family_fn: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """Sort candidates by -abs(ic) and cap total while strictly enforcing per-family diversity."""
+    if not items or max_total <= 0:
+        return []
+    ordered = sorted(
+        (x for x in items if isinstance(x, dict)),
+        key=lambda x: -abs(float(x.get("ic") or 0.0)),
+    )
+    get_fam = family_fn or infer_factor_family
+    cap_fam = int(max_per_family) if max_per_family and int(max_per_family) > 0 else int(max_total)
+    fam_counts: Dict[str, int] = {}
+    selected: List[Dict[str, Any]] = []
+    for item in ordered:
+        if len(selected) >= max_total:
+            break
+        fam = str(get_fam(item) or "unknown").strip().lower() or "unknown"
+        if fam_counts.get(fam, 0) >= cap_fam:
+            continue
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+        selected.append(item)
+    return selected
+
+
+def _signal_of(name: str, rows, closes, highs, lows, vols, symbol: str = "BTCUSDT"):
     """取某因子的离散信号序列；不可用返回 None（诚实跳过，不伪造）。"""
     import factor_combo as fc
     try:
+        params = {"_symbol": symbol} if symbol else {}
         return fc.compute_factor_series(
-            {"name": name, "weight": 1.0, "params": {}},
+            {"name": name, "weight": 1.0, "params": params},
             rows, closes, highs, lows, vols)
     except Exception:  # noqa: BLE001 —— 因子不可加载/参数缺失 → 跳过（不伪造）
         return None
@@ -875,7 +926,8 @@ def _evaluation_universe() -> List[str]:
 
 def evaluate_registry_factors(rows, tf: str = "15m", limit: Optional[int] = None,
                               factors: Optional[Sequence[str]] = None,
-                              verbose: bool = False) -> List[Dict[str, Any]]:
+                              verbose: bool = False,
+                              symbol: str = "BTCUSDT") -> List[Dict[str, Any]]:
     """阶段一：**流式**逐因子评估，只返回标量结果（不保留任何序列）。
 
     输入默认取 `_evaluation_universe()`（**全量**可加载因子），
@@ -896,7 +948,7 @@ def evaluate_registry_factors(rows, tf: str = "15m", limit: Optional[int] = None
 
     out: List[Dict[str, Any]] = []
     for i, name in enumerate(pool, 1):
-        sig = _signal_of(name, rows, closes, highs, lows, vols)
+        sig = _signal_of(name, rows, closes, highs, lows, vols, symbol=symbol)
         if not sig or len(sig) != len(closes):
             out.append({"factor": "%s@%s" % (name, tf), "tf": tf, "ok": False})
             continue
@@ -921,11 +973,56 @@ def evaluate_registry_factors(rows, tf: str = "15m", limit: Optional[int] = None
     return out
 
 
+def evaluate_factors_multi_tf(
+    bars_by_tf: Dict[str, List[Dict[str, Any]]],
+    factors: Optional[Sequence[str]] = None,
+    limit: Optional[int] = None,
+    verbose: bool = False,
+    symbol: str = "BTCUSDT",
+    prefer_tf: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Evaluate candidate factors across multiple timeframes strictly on [0..0.85N] search slices.
+
+    Picks the best-|IC| timeframe per base factor (breaking exact ties in favor of `prefer_tf` if given).
+    """
+    best_by_base: Dict[str, Tuple[Tuple[int, float, int], Dict[str, Any]]] = {}
+    for cand_tf, tf_rows in (bars_by_tf or {}).items():
+        if not tf_rows:
+            continue
+        evals = evaluate_registry_factors(
+            tf_rows, tf=cand_tf, limit=limit, factors=factors,
+            verbose=verbose, symbol=symbol,
+        )
+        for item in evals:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("factor") or "")
+            base = fid.rsplit("@", 1)[0]
+            if not base:
+                continue
+            eff_tf = str(item.get("tf") or cand_tf)
+            rank_key = (
+                1 if item.get("ok") else 0,
+                abs(float(item.get("ic") or 0.0)),
+                1 if (prefer_tf and eff_tf == prefer_tf) else 0,
+            )
+            prev = best_by_base.get(base)
+            if prev is None or rank_key > prev[0]:
+                enriched = dict(item)
+                enriched["tf"] = eff_tf
+                enriched["best_tf"] = eff_tf
+                best_by_base[base] = (rank_key, enriched)
+    out = [pair[1] for pair in best_by_base.values()]
+    out.sort(key=lambda d: -abs(float(d.get("ic") or 0.0)))
+    return out
+
+
 def select_active_factors(evals: List[Dict[str, Any]], rows,
                           ic_threshold: float = ACTIVE_IC_THRESHOLD,
                           corr_threshold: float = ACTIVE_CORR_THRESHOLD,
                           max_active: int = ACTIVE_MAX_FACTORS,
-                          top_k_for_corr: int = TOP_K_FOR_CORR) -> Dict[str, Any]:
+                          top_k_for_corr: int = TOP_K_FOR_CORR,
+                          max_per_family: int = ACTIVE_MAX_PER_FAMILY) -> Dict[str, Any]:
     """阶段二：IC 门限筛选 + 相关性去冗余 + 上限截断 → `active_factors`。
 
     去冗余的必要性：IC 达标但彼此高度相关的因子不提供信息增益，只会让
@@ -1085,9 +1182,14 @@ def select_active_factors(evals: List[Dict[str, Any]], rows,
 
     selected: List[Dict[str, Any]] = []
     dropped_redundant: List[Dict[str, Any]] = []
+    fam_counts: Dict[str, int] = {}
+    cap_fam = int(max_per_family) if max_per_family and int(max_per_family) > 0 else int(max_active)
     for e in passed:
         if len(selected) >= max_active:
             break
+        fam = infer_factor_family(e)
+        if fam_counts.get(fam, 0) >= cap_fam:
+            continue
         redundant_with = None
         for s in selected:
             if _pair_corr(e["factor"], s["factor"]) > corr_threshold:
@@ -1102,8 +1204,10 @@ def select_active_factors(evals: List[Dict[str, Any]], rows,
             dropped_redundant.append({"factor": e["factor"], "redundant_with": redundant_with,
                                       "ic": e.get("ic")})
             continue
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
         selected.append({
             "factor": e["factor"], "name": e["factor"], "tf": e.get("tf"),
+            "family": fam,
             "ic": e.get("ic"), "ir": e.get("ir"), "turnover": e.get("turnover"),
             "spread": e.get("spread"), "win_rate": e.get("win_rate"),
             "active_rate": e.get("active_rate"), "n_bars": e.get("n_bars"),
@@ -1117,6 +1221,7 @@ def select_active_factors(evals: List[Dict[str, Any]], rows,
                                   "turnover": e.get("turnover"),
                                   "ic": e.get("ic")} for e in _inactive],
             "min_active_rate": ACTIVE_MIN_ACTIVE_RATE,
+            "max_per_family": cap_fam,
             "evaluated": len(evals), "passed_ic": len(passed)}
 
 
@@ -1125,6 +1230,7 @@ def build_active_report(rows, symbol: str = "BTCUSDT", tf: str = "15m",
                         ic_threshold: float = ACTIVE_IC_THRESHOLD,
                         corr_threshold: float = ACTIVE_CORR_THRESHOLD,
                         max_active: int = ACTIVE_MAX_FACTORS,
+                        max_per_family: int = ACTIVE_MAX_PER_FAMILY,
                         write_to: Optional[Union[str, Path]] = None,
                         verbose: bool = False) -> Dict[str, Any]:
     """产出**读者契约**的报告（`active_factors` 等）并可选落盘。
@@ -1132,9 +1238,13 @@ def build_active_report(rows, symbol: str = "BTCUSDT", tf: str = "15m",
     schema 严格对齐 `strategy._candidate_factor_pool()` / `factor_health_audit`
     / `governance` 三处读者的既有读法。
     """
-    evals = evaluate_registry_factors(rows, tf=tf, limit=limit, verbose=verbose)
+    eval_kw: Dict[str, Any] = {"tf": tf, "limit": limit, "verbose": verbose}
+    if symbol != "BTCUSDT":
+        eval_kw["symbol"] = symbol
+    evals = evaluate_registry_factors(rows, **eval_kw)
     sel = select_active_factors(evals, rows, ic_threshold=ic_threshold,
-                               corr_threshold=corr_threshold, max_active=max_active)
+                                corr_threshold=corr_threshold, max_active=max_active,
+                                max_per_family=max_per_family)
     report = {
         "symbol": symbol,
         "timeframe": tf,
@@ -1155,6 +1265,7 @@ def build_active_report(rows, symbol: str = "BTCUSDT", tf: str = "15m",
             "ic_threshold": ic_threshold,
             "correlation_threshold": corr_threshold,
             "max_active_factors": max_active,
+            "max_per_family": max_per_family,
             "generator": "factor_eval.build_active_report",
             "note": ("因子筛选只使用 isolate_search_slice（剔除锁定段）；"
                      "IC 口径 = 第 i 根 bar 信号 ↔ i→i+h 前向收益，无跨期对齐"),

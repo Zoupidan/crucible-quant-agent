@@ -1,15 +1,49 @@
-"""知识库整理节点：把散落条目重组为结构化 library.md，供策略节点引用。"""
+"""知识库整理节点：增量索引 + 高信号蒸馏，编译 library.md 与 factor_library.md 供策略节点引用。"""
 import json
-from collections import defaultdict
+import logging
+import os
+import re
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from config import D_EVOLUTION, D_KNOWLEDGE, D_KNOWLEDGE_ENTRIES, D_SIGNALS_CUSTOM
-from state import read_json
+from state import read_json, write_json_atomic
 
 # 因子中台真实评价数据源（factor_eval.json，由 factor_eval.py 原子落盘）。
 # Worker G 审计修复：factor_library.md 的"因子实证评价看板"只准从本数据源
 # 计算生成；数据缺失时如实标注"（本轮无实证数据）"，严禁回退到手写示例常量。
 FACTOR_EVAL_PATH = D_EVOLUTION / "factor_eval.json"
+_IMPORT_D_KNOWLEDGE = D_KNOWLEDGE
+_IMPORT_D_KNOWLEDGE_ENTRIES = D_KNOWLEDGE_ENTRIES
+_IMPORT_D_EVOLUTION = D_EVOLUTION
+_IMPORT_FACTOR_EVAL_PATH = FACTOR_EVAL_PATH
+log = logging.getLogger("knowledge")
+
+_HIGH_SIGNAL_MAX_CARDS = 60
+_FACTOR_LIB_MAX_CARDS = 60
+_FACTOR_LIB_MAX_PLUGINS = 60
+
+
+def _factor_eval_path() -> Path:
+    if FACTOR_EVAL_PATH != _IMPORT_FACTOR_EVAL_PATH:
+        return Path(FACTOR_EVAL_PATH)
+    if D_EVOLUTION != _IMPORT_D_EVOLUTION:
+        return Path(D_EVOLUTION) / "factor_eval.json"
+    return Path(FACTOR_EVAL_PATH)
+
+
+def _entries_index_path() -> Path:
+    entries_dir = Path(D_KNOWLEDGE_ENTRIES)
+    know_dir = Path(D_KNOWLEDGE)
+    if (entries_dir.parent == know_dir
+            or know_dir != _IMPORT_D_KNOWLEDGE
+            or entries_dir == _IMPORT_D_KNOWLEDGE_ENTRIES):
+        return know_dir / "_entries_index.json"
+    return entries_dir.parent / "_entries_index.json"
+
+
+def _research_briefs_path() -> Path:
+    return Path(D_KNOWLEDGE) / "research_briefs.json"
 
 
 def _parse_factor_eval(data):
@@ -21,7 +55,8 @@ def _parse_factor_eval(data):
         flist = data.get("active_factors")
         if flist is None:
             flist = data.get("factors")
-        meta = {k: data[k] for k in ("symbol", "timestamp") if data.get(k) is not None}
+        meta = {k: data[k] for k in ("symbol", "timestamp", "active_factor_count")
+                if data.get(k) is not None}
     elif isinstance(data, list):
         flist, meta = data, {}
     else:
@@ -37,20 +72,164 @@ def _parse_factor_eval(data):
 def load_factor_eval():
     """读取因子中台最新真实评价数据。缺失/损坏/为空 → (None, None)，绝不伪造。"""
     try:
-        p = Path(FACTOR_EVAL_PATH)
+        p = _factor_eval_path()
         if not p.exists():
             return None, None
         return _parse_factor_eval(json.loads(p.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return None, None
 
-def load_entries(limit=None):
+
+def _safe_int(val, default=0):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _compact_entry_meta(data, fname):
+    """抽取条目精简元数据，剔除长代码正文，保证 _entries_index.json 轻量快速。"""
+    if not isinstance(data, dict):
+        return None
+    raw_params = data.get("params")
+    if isinstance(raw_params, list):
+        params = [
+            {
+                k: p.get(k)
+                for k in ("name", "default", "low", "high", "is_int")
+                if k in p
+            }
+            for p in raw_params[:6]
+            if isinstance(p, dict) and p.get("name")
+        ]
+    else:
+        params = []
+    raw_markets = data.get("markets")
+    markets = [str(m) for m in raw_markets[:4] if m] if isinstance(raw_markets, list) else []
+
+    fm_raw = data.get("factor_meta")
+    fm = {}
+    if isinstance(fm_raw, dict):
+        fm = {
+            "asset_type": fm_raw.get("asset_type"),
+            "factor_type": fm_raw.get("factor_type"),
+            "formula": str(fm_raw.get("formula") or "")[:160],
+            "signal_ref": fm_raw.get("signal_ref"),
+            "status": fm_raw.get("status"),
+            "suitable_timeframes": (
+                list(fm_raw.get("suitable_timeframes")[:4])
+                if isinstance(fm_raw.get("suitable_timeframes"), list) else ["15m", "1h", "4h"]
+            ),
+            "data_dependency": (
+                list(fm_raw.get("data_dependency")[:8])
+                if isinstance(fm_raw.get("data_dependency"), list) else []
+            ),
+        }
+        if fm_raw.get("market_state") is not None:
+            fm["market_state"] = str(fm_raw.get("market_state"))[:120]
+
+    ms = data.get("market_state", "")
+    if isinstance(ms, list):
+        ms_str = ", ".join(str(x) for x in ms[:4])
+    else:
+        ms_str = str(ms or "")
+
+    meta = {
+        "name": str(data.get("name") or fname[:-5]),
+        "family": str(data.get("family") or "未分类"),
+        "idea": str(data.get("idea") or "")[:320],
+        "market_state": ms_str[:120],
+        "invalidation": str(data.get("invalidation") or "")[:120],
+        "markets": markets,
+        "params": params,
+        "cycle": _safe_int(data.get("cycle"), 0),
+        "source": str(data.get("source") or ""),
+        "at": str(data.get("at") or ""),
+        "factor_meta": fm,
+    }
+    if fname.startswith("struct-") and isinstance(data.get("evidence"), dict):
+        ev = data["evidence"]
+        meta["evidence"] = {
+            "tag": ev.get("tag"),
+            "tag_meaning": str(ev.get("tag_meaning") or "")[:120],
+            "tf": ev.get("tf"),
+            "factors": list(ev.get("factors") or [])[:6],
+        }
+    return meta
+
+
+def _load_entries_incremental():
+    """基于 (mtime_ns, size) 的增量索引加载 entries/*.json，避免全量重复解析。"""
+    entries_dir = Path(D_KNOWLEDGE_ENTRIES)
+    stats = {"total": 0, "parsed": 0, "cached": 0, "pruned": 0}
+    if not entries_dir.exists():
+        return [], stats
+
+    disk_files = []
+    try:
+        with os.scandir(entries_dir) as it:
+            for de in it:
+                if de.name.endswith(".json") and de.is_file():
+                    try:
+                        st = de.stat()
+                        disk_files.append((de.name, de.path, int(st.st_mtime_ns), int(st.st_size)))
+                    except OSError:
+                        continue
+    except OSError as e:
+        log.warning("扫描知识条目目录失败: %s", e)
+        return [], stats
+
+    disk_files.sort(key=lambda x: x[0])
+    idx_path = _entries_index_path()
+    raw_idx = read_json(idx_path, {})
+    dir_key = str(entries_dir.resolve())
+    prev_map = {}
+    if isinstance(raw_idx, dict) and raw_idx.get("entries_dir") == dir_key:
+        if isinstance(raw_idx.get("entries"), dict):
+            prev_map = raw_idx["entries"]
+
+    new_map = {}
     entries = []
-    if D_KNOWLEDGE_ENTRIES.exists():
-        for p in sorted(D_KNOWLEDGE_ENTRIES.glob("*.json")):
-            e = read_json(p)
-            if e:
-                entries.append(e)
+    dirty = not idx_path.exists() or not isinstance(raw_idx, dict) or raw_idx.get("entries_dir") != dir_key
+    for fname, fpath, mtime_ns, size in disk_files:
+        rec = prev_map.get(fname)
+        if (isinstance(rec, dict)
+                and rec.get("mtime_ns") == mtime_ns
+                and rec.get("size") == size
+                and isinstance(rec.get("meta"), dict)):
+            meta = rec["meta"]
+            stats["cached"] += 1
+        else:
+            parsed = read_json(fpath)
+            meta = _compact_entry_meta(parsed, fname)
+            stats["parsed"] += 1
+            dirty = True
+        if meta:
+            new_map[fname] = {"mtime_ns": mtime_ns, "size": size, "meta": meta}
+            entries.append(meta)
+
+    pruned = len(set(prev_map) - set(new_map))
+    stats["pruned"] = pruned
+    stats["total"] = len(entries)
+    if pruned > 0:
+        dirty = True
+
+    if dirty:
+        try:
+            idx_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(idx_path, {
+                "version": 1,
+                "entries_dir": dir_key,
+                "entries": new_map,
+            })
+        except OSError as e:
+            log.warning("写入增量条目索引失败（不影响主流程）: %s", e)
+
+    return entries, stats
+
+
+def load_entries(limit=None):
+    entries, _stats = _load_entries_incremental()
     if limit is not None:
         return entries[-limit:]
     return entries
@@ -163,12 +342,73 @@ def _render_empirical_section(factors, meta):
     return lines
 
 
+def _infer_surface_family(item):
+    if isinstance(item, dict):
+        fam = str(item.get("family") or "").strip()
+        if fam:
+            return fam.lower()
+        fid = str(item.get("factor") or item.get("name") or "").strip()
+    else:
+        fid = str(item or "").strip()
+    base = fid.split("@", 1)[0].strip().lower()
+    norm = re.sub(r"_v\d+.*$", "", base)
+    return norm.split("_", 1)[0].strip() or base or "unknown"
+
+
+def _is_high_signal_entry(e):
+    fm = e.get("factor_meta") if isinstance(e.get("factor_meta"), dict) else {}
+    return (
+        e.get("source") == "research"
+        or fm.get("status") in ("active", "validated")
+        or bool(fm.get("signal_ref"))
+    )
+
+
+def _select_distilled_cards(entries, max_cards=_HIGH_SIGNAL_MAX_CARDS):
+    """去重后挑选高信号与最新条目，防止把数千张重复 OHLCV 卡整库倾倒进 prompt。"""
+    non_struct = [e for e in entries if not e.get("evidence") and e.get("family") != "组合结构失效"]
+    selected = []
+    seen = set()
+
+    # 1. 高信号基准卡片优先（research / active / validated / signal_ref）
+    for e in sorted(non_struct, key=lambda x: (-_safe_int(x.get("cycle"), 0), str(x.get("name") or ""))):
+        if not _is_high_signal_entry(e):
+            continue
+        key = str(e.get("name") or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        selected.append(e)
+        if len(selected) >= max_cards // 2:
+            break
+
+    # 2. 补充近期最新条目（按 cycle 降序）
+    for e in sorted(non_struct, key=lambda x: (-_safe_int(x.get("cycle"), 0), str(x.get("name") or ""))):
+        if len(selected) >= max_cards:
+            break
+        key = str(e.get("name") or "").strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        selected.append(e)
+    return selected
+
+
+def _load_research_briefs():
+    raw = read_json(_research_briefs_path(), [])
+    if isinstance(raw, dict):
+        raw = raw.get("briefs") or []
+    if not isinstance(raw, list):
+        return []
+    return [b for b in raw if isinstance(b, dict) and b.get("topic")]
+
+
 def render_factor_library(entries, registry=None, cycle=0, factor_eval=None):
     lines = [
         "# BTCUSDT 量化因子资产库 (Factor Asset Library)",
         "",
     ]
-    
+
     factor_cards = []
     semantics = []
     for e in entries:
@@ -182,56 +422,84 @@ def render_factor_library(entries, registry=None, cycle=0, factor_eval=None):
                 factor_cards.append(e)
             else:
                 semantics.append(e)
-                
+
     plugin_cards = []
-    seen_plugins = {e.get("factor_meta", {}).get("signal_ref") for e in factor_cards if e.get("factor_meta", {}).get("signal_ref")}
+    seen_plugins = {
+        e.get("factor_meta", {}).get("signal_ref")
+        for e in factor_cards
+        if e.get("factor_meta", {}).get("signal_ref")
+    }
     for key, pinfo in (registry or {}).items():
         if key not in seen_plugins:
             plugin_cards.append((key, pinfo))
-            
+
     total_factors = len(factor_cards) + len(plugin_cards)
     candidates = sum(1 for e in factor_cards if e.get("factor_meta", {}).get("status") == "candidate")
     active = sum(1 for e in factor_cards if e.get("factor_meta", {}).get("status", "active") == "active") + len(plugin_cards)
     validated = sum(1 for e in factor_cards if e.get("factor_meta", {}).get("status") == "validated")
-    
+
     lines.append(f"> 更新周期: cycle {cycle} | 总因子数: {total_factors} | 候选: {candidates} | 活跃: {active} | 已验证: {validated} | 专注标的: BTCUSDT")
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("## 1. 因子资产全景表 (Factor Summary Matrix)")
+    lines.append("## 1. 因子资产全景表 (Factor Summary Matrix - Distilled)")
     lines.append("")
     lines.append("| 因子标识 (Factor ID) | 家族 (Family) | 类型 (Type) | 表达式概要 (Formula Summary) | 适用周期 (TFs) | 适用市场状态 (Market State) | 状态 (Status) |")
     lines.append("|---|---|---|---|---|---|---|")
-    
-    for key, pinfo in sorted((registry or {}).items()):
-        fam = "WorldQuant 101 改编族" if key.startswith("alpha101_") else "微观结构/订单流量能族"
+
+    distilled_cards = _select_distilled_cards(factor_cards, max_cards=_FACTOR_LIB_MAX_CARDS)
+    _fe_factors, _fe_meta = None, {}
+    if factor_eval is None:
+        _fe_factors, _fe_meta = load_factor_eval()
+    elif isinstance(factor_eval, (dict, list)):
+        _fe_factors, _fe_meta = _parse_factor_eval(factor_eval)
+
+    active_names = []
+    if _fe_factors:
+        for item in _fe_factors:
+            base = str(item.get("factor") or item.get("name") or "").split("@")[0]
+            if base and base not in active_names:
+                active_names.append(base)
+    reg_items = []
+    reg_dict = registry or {}
+    for key in active_names:
+        if key in reg_dict:
+            reg_items.append((key, reg_dict[key]))
+    for key, pinfo in sorted(reg_dict.items()):
+        if len(reg_items) >= _FACTOR_LIB_MAX_PLUGINS:
+            break
+        if key not in active_names:
+            reg_items.append((key, pinfo))
+
+    for key, pinfo in reg_items[:_FACTOR_LIB_MAX_PLUGINS]:
+        fam = str(pinfo.get("family") or ("WorldQuant 101 改编族" if key.startswith("alpha101_") else "微观结构/订单流量能族"))
         ftype = "离散/连续"
         f_summary = (pinfo.get("rationale", "")[:35] or f"Plugin {key}").replace("|", "/")
-        tfs = "5m, 15m, 1h, 4h"
+        tfs = "15m, 1h, 4h"
         ms = str(pinfo.get("market_state", "vol_expand, trend_reversal")).replace("|", "/")
         stat = "active"
         lines.append(f"| `{key}` | {fam} | {ftype} | {f_summary} | {tfs} | {ms} | {stat} |")
-        
-    for e in factor_cards:
+
+    for e in distilled_cards:
         fm = e.get("factor_meta", {})
         fid = fm.get("signal_ref") or e.get("name", "")
         fam = e.get("family", "未分类")
         ftype = fm.get("factor_type", "discrete")
         f_summary = (fm.get("formula", "") or e.get("idea", ""))[:40].replace("|", "/")
-        tfs = ", ".join(fm.get("suitable_timeframes", ["5m", "15m", "1h", "4h"]))
+        tfs = ", ".join(fm.get("suitable_timeframes", ["15m", "1h", "4h"]))
         ms = str(e.get("market_state", fm.get("market_state", "全市场状态"))).replace("|", "/")
         stat = fm.get("status", "active")
         lines.append(f"| `{fid}` | {fam} | {ftype} | {f_summary} | {tfs} | {ms} | {stat} |")
-        
+
     lines.append("")
     lines.append("---")
     lines.append("")
-    lines.append("## 2. 因子家族与卡片详情 (Detailed Factor Cards by Family)")
+    lines.append("## 2. 因子家族与卡片详情 (High-Signal & Active Cards)")
     lines.append("")
-    
+
     by_family = defaultdict(list)
-    for key, pinfo in sorted((registry or {}).items()):
-        fam = "WorldQuant 101 改编因子族 (Formulaic Alpha 101)" if key.startswith("alpha101_") else "订单流与微观结构量能族 (Order Flow & Microstructure)"
+    for key, pinfo in reg_items[:_FACTOR_LIB_MAX_PLUGINS]:
+        fam = str(pinfo.get("family") or ("WorldQuant 101 改编因子族 (Formulaic Alpha 101)" if key.startswith("alpha101_") else "订单流与微观结构量能族 (Order Flow & Microstructure)"))
         by_family[fam].append({
             "name": key,
             "formula": pinfo.get("rationale", f"Plugin {key}"),
@@ -241,8 +509,8 @@ def render_factor_library(entries, registry=None, cycle=0, factor_eval=None):
             "invalidation": pinfo.get("invalidation", "未标注"),
             "plugin": f"trading/agent/signals_custom/{pinfo.get('file', key + '.py')}"
         })
-        
-    for e in factor_cards:
+
+    for e in distilled_cards:
         fam = e.get("family", "其他量化因子族")
         fm = e.get("factor_meta", {})
         sig_ref = fm.get("signal_ref")
@@ -256,14 +524,14 @@ def render_factor_library(entries, registry=None, cycle=0, factor_eval=None):
             "invalidation": e.get("invalidation", "未标注"),
             "plugin": plugin_path
         })
-        
+
     for fam_idx, (fam, cards) in enumerate(sorted(by_family.items()), 1):
         lines.append(f"### 2.{fam_idx} {fam}")
         for c in cards:
             lines.append(f"#### 【FactorCard】`{c['name']}`")
             lines.append(f"- **公式/逻辑**: {c['formula']}")
             lines.append(f"- **数据依赖**: `{c['data_dep']}`")
-            
+
             raw_p = c.get("params", [])
             plist = raw_p if isinstance(raw_p, list) else []
             p_strs = []
@@ -275,43 +543,36 @@ def render_factor_library(entries, registry=None, cycle=0, factor_eval=None):
                 lines.extend(p_strs)
             else:
                 lines.append("- **参数范围**: `无外部参数 / 规则型常量`")
-                
+
             lines.append(f"- **适用状态**: `{c['market_state']}`")
             lines.append(f"- **失效条件**: `{c['invalidation']}`")
             lines.append(f"- **注册插件**: `{c['plugin']}`")
             lines.append("")
-            
+
     lines.append("---")
     lines.append("")
     # Worker G 审计修复：原 18 行手写 sample_profiles（IC/Q5-Q1/换手全为常量）
     # 是喂给策略 LLM 的提示层假证据，已整体移除；现只从 factor_eval.json
     # 真实计算，数据不可用时如实标注"（本轮无实证数据）"。
-    _fe_factors, _fe_meta = None, {}
-    if factor_eval is None:
-        _fe_factors, _fe_meta = load_factor_eval()
-    elif isinstance(factor_eval, dict):
-        _fe_factors, _fe_meta = _parse_factor_eval(factor_eval)
-    elif isinstance(factor_eval, list):
-        _fe_factors, _fe_meta = _parse_factor_eval(factor_eval)
     lines.extend(_render_empirical_section(_fe_factors, _fe_meta))
-        
+
     lines.append("")
     lines.append("---")
     lines.append("")
     lines.append("## 4. 知识语义与先验经验索引 (Knowledge Semantics Cross-Reference)")
     lines.append("")
-    
+
     lines.append("### 4.1 订单流微观结构经验与硬性先验")
     lines.append("- **CVD 归一化极值约束 (D-015 先验)**: BTCUSDT 5m CVD 归一化 p99≈0.0596，阈值禁设 >0.10（避免导致 0 交易）。")
     lines.append("- **主动买卖能流共振**: 长上/下影线清算发生后，需结合 `cvd_norm` 确认被动吸收或主动脉冲方向。")
     lines.append("")
-    
+
     lines.append("### 4.2 市场状态与机制分类定义")
     lines.append("- `trend_up` / `trend_down`: EMA(20) 斜率显著且 ADX > 25，价格处于布林带中轨上方/下方。")
     lines.append("- `vol_squeeze` / `vol_expand`: 布林带宽度处于 100 根历史分位数 < 20% (挤压) 或 > 80% (扩张)。")
     lines.append("- `choppy_range` / `range_boundary`: ADX < 20 且价格在历史 N 根极值通道内震荡。")
     lines.append("")
-    
+
     lines.append("### 4.3 既有定性知识条目与规则映射")
     for s in semantics[:20]:
         ms = s.get("market_state", "")
@@ -319,22 +580,72 @@ def render_factor_library(entries, registry=None, cycle=0, factor_eval=None):
         lines.append(f"- **{s.get('name')}** ({s.get('family')}): {s.get('idea', '')}"
                      + (f" | 适用: {ms}" if ms else "")
                      + (f" | 失效: {inv}" if inv else ""))
-                     
+
     lines.append("")
     lines.append("### 4.4 进化经验教训沉淀")
     lines.append(lessons_digest())
     lines.append("")
-    
+
     return "\n".join(lines)
+
+
+def _render_selection_surface_summary(fe_factors, fe_meta):
+    lines = ["## 1. 活跃因子选择面摘要 (Active Selection Surface)", ""]
+    if not fe_factors:
+        lines.append("（本轮无实证选择面数据 —— factor_eval.json 缺失或为空）")
+        lines.append("")
+        return lines
+
+    tf_counts = Counter()
+    fam_counts = Counter()
+    for item in fe_factors:
+        fid = str(item.get("factor") or item.get("name") or "")
+        tf = str(item.get("best_tf") or item.get("tf") or (fid.split("@")[1] if "@" in fid else "?"))
+        tf_counts[tf] += 1
+        fam_counts[_infer_surface_family(item)] += 1
+
+    tf_desc = ", ".join(f"{k}:{v}" for k, v in sorted(tf_counts.items()))
+    fam_desc = ", ".join(f"{k}:{v}" for k, v in fam_counts.most_common(12))
+    count_val = (fe_meta or {}).get("active_factor_count", len(fe_factors))
+    lines.append(f"- **active_factor_count**: {count_val} | **周期分布 (best_tf)**: {tf_desc}")
+    lines.append(f"- **家族分布**: {fam_desc}")
+    if (fe_meta or {}).get("timestamp"):
+        lines.append(f"- **更新时间**: {fe_meta['timestamp']}")
+    lines.append("")
+    lines.append("| 活跃因子 | best_tf | 家族 | IC |")
+    lines.append("|---|---|---|---|")
+    for item in fe_factors[:20]:
+        fid = str(item.get("factor") or item.get("name") or "?")
+        tf = str(item.get("best_tf") or item.get("tf") or (fid.split("@")[1] if "@" in fid else "—"))
+        fam = _infer_surface_family(item)
+        lines.append(f"| `{fid}` | {tf} | {fam} | {_fmt_num(item.get('ic'))} |")
+    lines.append("")
+    return lines
+
+
+def _render_research_briefs_section(briefs):
+    lines = ["## 2. 外部量化研究简报 (External Research Briefs)", ""]
+    if not briefs:
+        lines.append("（暂无外部研究简报）")
+        lines.append("")
+        return lines
+    for b in briefs[-12:]:
+        tfs = ", ".join(str(x) for x in (b.get("target_tfs") or []))
+        deps = ", ".join(str(x) for x in (b.get("data_needed") or []))
+        hint = b.get("exit_hint") or ""
+        lines.append(
+            f"- **{b.get('topic')}** ({b.get('source', 'search')} | {b.get('at', '')}): "
+            f"{b.get('hypothesis', '')}"
+            + (f" | 数据: [{deps}]" if deps else "")
+            + (f" | 周期: [{tfs}]" if tfs else "")
+            + (f" | 出场提示: {hint}" if hint else "")
+        )
+    lines.append("")
+    return lines
+
 
 def run(state, ctx):
     # ── 组合结构合规扫描（2026-09-12 新增；模块 agent/combo_structure.py）────────
-    # 把"名义多因子、实际单因子 / 共激活全反向 / 完全冗余"这一族**结构性发现**
-    # 沉淀为**持久知识条目**。董事会第 6 轮点明的缺口：旧的组合归因只进
-    # evolution/lessons.json（KEEP_LESSONS=60 滚动窗口）⇒ 会随时间被挤掉、蒸发；
-    # 而结构性问题恰恰是"过拟合温床 + 对 D-003 单因子禁令的形式规避"，
-    # 必须长期留在知识库里、并进入后续策略生成的 prompt。
-    # 纯机械（只算因子序列的激活/共激活统计，不调用 LLM）；失败绝不阻塞知识节点。
     struct_note = ""
     try:
         import combo_structure
@@ -347,17 +658,60 @@ def run(state, ctx):
     except Exception as _e:  # noqa: BLE001 —— 扫描失败不得影响知识库渲染
         struct_note = "结构合规扫描失败（已忽略）：%s" % type(_e).__name__
 
-    entries = load_entries()
+    entries, idx_stats = _load_entries_incremental()
     by_family = defaultdict(list)
+    struct_entries = []
     for e in entries:
-        by_family[e.get("family", "未分类")].append(e)
-    lines = ["# 交易策略知识库", "", f"> 更新: cycle {state['cycle']} | 条目 {len(entries)} | 家族 {len(by_family)}", ""]
-    for family in sorted(by_family):
-        lines.append(f"## {family}")
-        for e in by_family[family]:
-            # 防御：params 元素约定为 {name,default,low,high}；字符串注记/字典/None 等异形数据
-            # 只跳过不炸节点（c451 crashloop 根因：str.get 爆炸致 24s/次连续重启；
-            # 2026-08-28 再修：params 为 dict 时切片会抛 unhashable type: slice）
+        if e.get("evidence") or e.get("family") == "组合结构失效":
+            struct_entries.append(e)
+        else:
+            by_family[e.get("family", "未分类")].append(e)
+
+    fe_factors, fe_meta = load_factor_eval()
+    briefs = _load_research_briefs()
+    distilled = _select_distilled_cards(entries, max_cards=_HIGH_SIGNAL_MAX_CARDS)
+
+    lines = [
+        "# 交易策略知识库",
+        "",
+        (f"> 更新: cycle {state['cycle']} | 条目 {len(entries)} | 家族 {len(by_family)} "
+         f"| 增量解析 {idx_stats['parsed']} (缓存命中 {idx_stats['cached']})"),
+        "",
+    ]
+    lines.extend(_render_selection_surface_summary(fe_factors, fe_meta))
+    lines.extend(_render_research_briefs_section(briefs))
+
+    lines.append("## 3. 家族与模板统计 (Family & Template Summary)")
+    lines.append("")
+    if by_family:
+        lines.append("| 家族 | 条目数 | 最新周期 | 代表条目 |")
+        lines.append("|---|---|---|---|")
+        for fam in sorted(by_family):
+            items = by_family[fam]
+            max_cyc = max((_safe_int(x.get("cycle"), 0) for x in items), default=0)
+            rep_names = ", ".join(str(x.get("name") or "")[:30] for x in items[-2:])
+            lines.append(f"| {fam.replace('|', '/')} | {len(items)} | c{max_cyc} | {rep_names.replace('|', '/')} |")
+    else:
+        lines.append("（暂无条目）")
+    lines.append("")
+
+    if struct_entries:
+        lines.append("## 4. 组合结构失效警示 (Structural Warnings)")
+        lines.append("")
+        for s in struct_entries[-10:]:
+            ev = s.get("evidence") or {}
+            fs = "+".join(str(x) for x in (ev.get("factors") or []))
+            lines.append(f"- **{s.get('name', 'struct')}**: {fs} @{ev.get('tf', '?')} | {ev.get('tag', '?')} ({ev.get('tag_meaning', '')})")
+        lines.append("")
+
+    lines.append("## 5. 高信号与近期精选卡片 (High-Signal & Recent Cards)")
+    lines.append("")
+    dist_by_family = defaultdict(list)
+    for e in distilled:
+        dist_by_family[e.get("family", "未分类")].append(e)
+    for family in sorted(dist_by_family):
+        lines.append(f"### {family}")
+        for e in dist_by_family[family]:
             _raw_params = e.get("params", [])
             _param_list = _raw_params if isinstance(_raw_params, list) else []
             params = ", ".join(
@@ -371,19 +725,22 @@ def run(state, ctx):
                          + (f" | 失效条件: {inv}" if inv else "")
                          + (f" | 参数: {params}" if params else ""))
         lines.append("")
-    path = D_KNOWLEDGE / "library.md"
+
+    path = Path(D_KNOWLEDGE) / "library.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
-    
+
     # Render factor_library.md
-    registry = read_json(D_SIGNALS_CUSTOM / "registry.json", {})
+    registry = read_json(Path(D_SIGNALS_CUSTOM) / "registry.json", {})
     factor_md = render_factor_library(entries, registry, state.get("cycle", 0))
-    path_factor = D_KNOWLEDGE / "factor_library.md"
+    path_factor = Path(D_KNOWLEDGE) / "factor_library.md"
     path_factor.write_text(factor_md, encoding="utf-8")
-    
+
     state["knowledge_count"] = len(entries)
     return {
         "node": "knowledge", "next": "strategy",
-        "digest": (f"知识库整理完成: {len(entries)}条/{len(by_family)}家族 → {path.name}"
+        "digest": (f"知识库整理完成: {len(entries)}条/{len(by_family)}家族"
+                   f"(增量解析{idx_stats['parsed']}/缓存{idx_stats['cached']}) → {path.name}"
                    + (f" | {struct_note}" if struct_note else "")),
+        "index_stats": idx_stats,
     }
