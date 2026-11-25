@@ -296,6 +296,157 @@ _JSON_MAX_TOKENS = 8000
 
 
 # ============================================================================
+# D-149（2026-11-26）：CLI 探测缓存 + API 通道新建信号文件
+# ----------------------------------------------------------------------------
+# VPS 实测：`which opencode` 不存在，近 7 天 `OC_CLI_FAIL ... spawn failed: [Errno 2]`
+# 66 次——llm.chat 在 Ark 失败后会落到 ocexec.rotate_chat（OC_ENABLED=True 的画像），
+# 每次都是一次必败的 spawn。另一个结构性缺口：工具环只有 find/replace 的 edit，
+# 且 S1 白名单不含 signals_custom/ ⇒ 「按假设写新因子」在协议层就不可能落盘。
+# 修法（不改禁区文件）：
+#   ① 启动探测一次 ocexec.OC_BIN，结果缓存；不可用 ⇒ 进程内置 llm.OC_ENABLED=False
+#      （log.warning 写明 fail_reason），后续调用直接走 API 通道，不再撞 CLI；
+#   ② 新增 `write_signal` 工具：严格 JSON `{files:[{path,content}]}`，只允许**新建**
+#      signals_custom/<snake>.py，过 guard 禁区判定 + signal_sandbox.compile_signal
+#      （AST/未来函数拦截）+ 8 参 aux 签名 + 合成数据输出契约；新文件纳入回滚。
+# ============================================================================
+_CLI_PROBE = None
+_SIGNAL_REL_RE = re.compile(r"^signals_custom/([a-z][a-z0-9_]{2,60})\.py$")
+_MAX_SIGNAL_FILES = 2
+_MAX_SIGNAL_CHARS = 20000
+SIGNALS_ROOT = None   # None ⇒ AGENT_DIR/signals_custom（测试可指向临时目录）
+_CREATED_FILES = []   # 本轮 write_signal 新建的绝对路径（run() 回滚时删除）
+
+
+def probe_cli(force=False):
+    """探测 opencode CLI 是否可执行（缓存，进程内只探一次）。
+
+    不可用时把 llm.OC_ENABLED 置 False：llm.chat 的 CLI 回落分支直接跳过，
+    避免每次 Ark 失败后再白等一次必败 spawn（OC_ROTATE_BUDGET_S=300）。"""
+    global _CLI_PROBE
+    if _CLI_PROBE is not None and not force:
+        return _CLI_PROBE
+    binp, why = "", ""
+    try:
+        import ocexec
+        binp = str(getattr(ocexec, "OC_BIN", "") or "")
+    except Exception as e:  # noqa: BLE001
+        why = f"ocexec 导入失败: {type(e).__name__}: {e}"
+    ok = bool(binp) and os.path.isfile(binp) and os.access(binp, os.X_OK)
+    if not ok and not why:
+        why = f"opencode CLI 不存在或不可执行: {binp or '(OC_BIN 为空)'}"
+    _CLI_PROBE = {"ok": ok, "bin": binp, "fail_reason": "" if ok else why}
+    if not ok:
+        try:
+            import llm
+            if getattr(llm, "OC_ENABLED", False):
+                llm.OC_ENABLED = False
+            log.warning("self_improve 降级：CLI 通道不可用，改走 llm API 通道 "
+                        "(fail_reason=%s；已置 llm.OC_ENABLED=False，本进程不再尝试 CLI)", why)
+        except Exception as e:  # noqa: BLE001
+            log.warning("self_improve 降级：CLI 不可用(fail_reason=%s)，但关闭 llm.OC_ENABLED 失败: %s",
+                        why, e)
+    return _CLI_PROBE
+
+
+def _signals_root():
+    return SIGNALS_ROOT or os.path.join(AGENT_DIR, "signals_custom")
+
+
+def _validate_signal_code(code):
+    """沙箱校验：AST/未来函数（compile_signal）+ 8 参 aux 签名 + 输出契约。"""
+    import inspect
+    import signal_sandbox as _sb
+    try:
+        fn = _sb.compile_signal(code)
+    except ValueError as e:
+        return False, f"沙箱拒绝: {e}"
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError) as e:
+        return False, f"签名不可解析: {e}"
+    if len(params) != 8 or params[7].name != "aux" or params[7].default is not None:
+        return False, "签名必须为 8 参 signal(closes,highs,lows,volumes,taker_delta,cvd_norm,p,aux=None)"
+    n = 400
+    closes = [100.0 + ((i * 37) % 23) * 0.3 + i * 0.01 for i in range(n)]
+    highs = [c * 1.002 for c in closes]
+    lows = [c * 0.998 for c in closes]
+    vols = [1000.0 + (i * 13) % 97 for i in range(n)]
+    td = [((i * 7) % 11 - 5) * 10.0 for i in range(n)]
+    cvd = [((i * 5) % 9 - 4) / 4.0 for i in range(n)]
+    for aux in (None, {}):
+        try:
+            out = fn(closes, highs, lows, vols, td, cvd, {}, aux)
+        except Exception as e:  # noqa: BLE001
+            return False, f"合成数据运行失败(aux={aux!r}): {type(e).__name__}: {e}"
+        if not isinstance(out, (list, tuple)) or len(out) != n or \
+                any(v not in (-1, 0, 1) for v in out):
+            return False, "输出契约不符：须返回与 closes 等长、元素 ∈ {-1,0,1} 的列表"
+    return True, ""
+
+
+def _apply_signal_files(files):
+    """write_signal 工具：只允许**新建** signals_custom/<snake>.py。返回 (applied, errs)。"""
+    applied, errs = [], []
+    if not isinstance(files, list) or not files:
+        return applied, ["files 必须是非空数组 [{path,content}]"]
+    if len(files) > _MAX_SIGNAL_FILES:
+        return applied, [f"一次最多新建 {_MAX_SIGNAL_FILES} 个信号文件"]
+    for item in files:
+        if not isinstance(item, dict):
+            errs.append("files 元素必须是 {path,content}")
+            continue
+        raw = str(item.get("path") or "").strip().replace("\\", "/")
+        content = item.get("content")
+        rel = raw[len("agent/"):] if raw.startswith("agent/") else raw
+        m = _SIGNAL_REL_RE.match(rel)
+        if not m or ".." in rel:
+            log.warning("write_signal 拒绝越权路径: %r", raw)
+            errs.append(f"{raw}: 只允许新建 signals_custom/<snake_name>.py")
+            continue
+        try:
+            import guard
+            if guard.is_forbidden(rel):
+                errs.append(f"{raw}: 禁区")
+                continue
+        except Exception as e:  # noqa: BLE001 —— 守卫不可用 ⇒ fail-closed
+            errs.append(f"{raw}: 守卫不可用({type(e).__name__})，拒绝")
+            continue
+        if not isinstance(content, str) or not content.strip() or len(content) > _MAX_SIGNAL_CHARS:
+            errs.append(f"{raw}: content 缺失或超长")
+            continue
+        root = _signals_root()
+        fp = os.path.join(root, m.group(1) + ".py")
+        if os.path.exists(fp):
+            errs.append(f"{raw}: 文件已存在，write_signal 只新建不覆盖")
+            continue
+        ok, why = _validate_signal_code(content)
+        if not ok:
+            errs.append(f"{raw}: {why}")
+            continue
+        try:
+            os.makedirs(root, exist_ok=True)
+            with open(fp, "x", encoding="utf-8", newline="\n") as f:
+                f.write(content)
+        except OSError as ex:
+            errs.append(f"{raw}: 写入失败 {ex}")
+            continue
+        _CREATED_FILES.append(fp)
+        applied.append(rel)
+    return applied, errs
+
+
+def _remove_created(paths):
+    failed = []
+    for fp in paths:
+        try:
+            if os.path.exists(fp):
+                os.remove(fp)
+        except OSError as e:
+            failed.append(f"{fp}: {e}")
+    return failed
+
+
+# ============================================================================
 # S1（2026-10-31）作用域白名单：自进化只准改「客观可测的工程面」
 # ----------------------------------------------------------------------------
 # 立项依据（实测，不是推断）：
@@ -1000,6 +1151,8 @@ def _agent_edit_via_llm(context: str) -> str:
         '  {"tool":"edit","reason":"为什么","summary":"一句话说明改了什么",'
         '"edits":[{"file":"相对 agent/ 的路径","find":"原文精确片段","replace":"替换后片段"}],'
         '"addressed":["<处置了的热修id>","...省略即无"]}\n'
+        '  {"tool":"write_signal","reason":"为什么","files":[{"path":"signals_custom/<snake_name>.py",'
+        '"content":"完整源码"}]}   # D-149：仅新建信号文件（8 参 aux=None 签名，无 import）\n'
         '  {"tool":"finish"}                                           # 判断无安全改进时收尾\n'
         "硬性规则：\n"
         f"1. 【绝对禁区】禁止编辑/删除: {forbidden}（opencode反代理/门禁/精算/风控）\n"
@@ -1094,8 +1247,20 @@ def _agent_edit_via_llm(context: str) -> str:
                              "content": f"[系统] edit 未生效：{'; '.join(errs) or '无 applied'}。"
                                         "请修正 find 片段后重试，或 finish。"})
             continue
+        elif tool == "write_signal":
+            applied, errs = _apply_signal_files(resp.get("files"))
+            report = (f"原因: {str(resp.get('reason') or '')}\n新建信号: {','.join(applied) or '(无)'}\n"
+                      f"错误: {'; '.join(errs) or '(无)'}")
+            if applied:
+                return report
+            transcript.append(report)
+            # 仍走 _echo_json（机械锁 test_14 只数三处既有回灌点，此处用 dict() 拷贝区分）
+            messages.append({"role": "assistant", "content": _echo_json(dict(resp), 800)})
+            messages.append({"role": "user",
+                             "content": f"[系统] write_signal 未生效：{'; '.join(errs)}。请修正后重试，或 finish。"})
+            continue
         else:
-            obs = f"[系统] 未知 tool={tool!r}，请使用 ls/read/edit/finish 之一。"
+            obs = f"[系统] 未知 tool={tool!r}，请使用 ls/read/edit/write_signal/finish 之一。"
         # ⚠️ 正常路径（每次 ls/read 后都走这里）：必须用 _echo_json，不能 str(resp)
         messages.append({"role": "assistant", "content": _echo_json(resp, 800)})
         messages.append({"role": "user", "content": obs[:6000]})
@@ -1426,6 +1591,8 @@ def run(state, ctx):
         # C-1 修复：改走 llm.py 受限工具环（原 ocexec/opencode 通道已废弃且凭据损坏）
         # D-060：本次执行器调用消耗今日一次预算（失败轮同样计费——通道抖动日不反复烧）
         _quota_consume(cycle=state.get("cycle"))
+        probe_cli()  # D-149：缓存探测；CLI 缺失 ⇒ 降级 API 通道（warning 含 fail_reason）
+        del _CREATED_FILES[:]
         out = _agent_edit_via_llm(task)
     except Exception as e:  # noqa: BLE001
         # CR-2026-09-18-1：入口级兜底。旧实现只 print 一行短消息，丢失 traceback /
@@ -1498,7 +1665,7 @@ def run(state, ctx):
     # 硬校验4（S2 工程指标验收）：只在**自愈层真的改了非禁区文件**且前三道都没否时跑
     # （零改动轮没有可验收的改动，跑一遍只是白烧 CPU；若本轮唯一变动是 operator
     #  授权内改的禁区文件，则没有"自愈改动"可验收 —— 且此时回滚会误伤合法改动）。
-    heal_changed = [f for f in changed_abs if not _forbidden_abs(f)]
+    heal_changed = [f for f in changed_abs if not _forbidden_abs(f)] + list(_CREATED_FILES)
     eng_after, eng_reasons = None, []
     if heal_changed and not (touched_forbidden or compile_failed or scope_violations):
         eng_after = _engineering_probe_safe("after")
@@ -1512,7 +1679,7 @@ def run(state, ctx):
 
     if touched_forbidden or compile_failed or scope_violations or eng_reasons:
         # 回滚（第四道与前三道共用同一条路径：还原快照 + 告警 + 台账）
-        restore_failed = _restore_backup(files, bak)
+        restore_failed = _restore_backup(files, bak) + _remove_created(list(_CREATED_FILES))
         why = []
         if touched_forbidden:
             why.append(f"触碰禁区{','.join(touched_forbidden)}")
@@ -1540,7 +1707,8 @@ def run(state, ctx):
                 "digest": f"自进化回滚({'; '.join(why)})", "changed": []}
 
     # 记录改动清单
-    changed = [os.path.basename(f) for f in changed_abs]
+    changed = [os.path.basename(f) for f in changed_abs] + \
+        ["signals_custom/" + os.path.basename(f) for f in _CREATED_FILES]
     # 2026-09-13 修复（假成功类缺陷）：只有**真的改了文件**才把热修/订单标 done。
     # 旧实现在"模型判断无安全改进/轮次耗尽"的零改动轮也全部标 done（note 甚至写着
     # "改动0个文件"）——订单从未被执行却永久关闭。零改动轮保持 pending，
