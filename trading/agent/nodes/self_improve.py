@@ -29,10 +29,12 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from pathlib import Path
+
 from config import CRYPTO_TFS, D_EVOLUTION, FORBIDDEN_FILES
 import notify
 import ceo_controls
-from state import read_json, write_json_atomic
+from state import read_json, slugify, write_json_atomic
 
 log = logging.getLogger("self_improve")
 
@@ -42,6 +44,16 @@ HOTFIX_FILE = D_EVOLUTION / "audit_hotfixes.json"
 # spec 里引用 0 次 ⇒ 卡片写完没人消费。这里让 self_improve 的写码工具环认领，
 # 实现成功后回写 status=implemented（下一次 run 开头结算）。
 IMPLEMENT_QUEUE = D_EVOLUTION / "implement_queue.json"
+_IMPORT_D_EVOLUTION = D_EVOLUTION
+_IMPORT_IMPLEMENT_QUEUE = IMPLEMENT_QUEUE
+
+
+def _implement_queue_path() -> Path:
+    if IMPLEMENT_QUEUE != _IMPORT_IMPLEMENT_QUEUE:
+        return Path(IMPLEMENT_QUEUE)
+    if D_EVOLUTION != _IMPORT_D_EVOLUTION:
+        return Path(D_EVOLUTION) / "implement_queue.json"
+    return Path(IMPLEMENT_QUEUE)
 
 
 def _pending_cards(limit: int = 3):
@@ -51,10 +63,39 @@ def _pending_cards(limit: int = 3):
             return _ta.consume_factor(limit=limit, worker="self_improve")
     except Exception:  # noqa: BLE001
         pass
-    q = read_json(IMPLEMENT_QUEUE, [])
+    q = read_json(_implement_queue_path(), [])
     if not isinstance(q, list):
         return []
     return [c for c in q if isinstance(c, dict) and c.get("status") == "pending"][:limit]
+
+
+def prune_stale_implement_queue(current_cycle, max_age_cycles: int = 500) -> int:
+    """把超过 max_age_cycles 轮仍 pending 的积压因子工单归档为 archived_stale。"""
+    qpath = _implement_queue_path()
+    q = read_json(qpath, [])
+    if not isinstance(q, list) or not q:
+        return 0
+    try:
+        cur = int(current_cycle or 0)
+    except (TypeError, ValueError):
+        return 0
+    age_lim = int(max_age_cycles)
+    pruned = 0
+    for entry in q:
+        if not isinstance(entry, dict) or entry.get("status") != "pending":
+            continue
+        try:
+            src_cyc = int(entry.get("source_cycle") or 0)
+        except (TypeError, ValueError):
+            src_cyc = 0
+        if (cur - src_cyc) > age_lim:
+            entry["status"] = "archived_stale"
+            entry["archived_cycle"] = cur
+            pruned += 1
+    if pruned > 0:
+        write_json_atomic(qpath, q)
+        log.info("归档过期因子实现工单: %d 条 (cycle=%d, max_age=%d)", pruned, cur, age_lim)
+    return pruned
 
 
 def cards_block(cards) -> str:
@@ -75,8 +116,102 @@ def cards_block(cards) -> str:
             + "\n".join(lines) + "\n\n")
 
 
+def hypotheses_block(hyps) -> str:
+    """把待验证研究假设渲染成任务块（支持 8 参 aux=None 现代信号签名）。"""
+    if not hyps:
+        return ""
+    lines = []
+    for h in hyps:
+        if not isinstance(h, dict):
+            continue
+        hid = str(h.get("id") or "")
+        topic = str(h.get("topic") or "")[:80]
+        hyp = str(h.get("hypothesis") or "")[:160]
+        data_n = ",".join(str(x) for x in (h.get("data_needed") or [])[:5])
+        tfs = ",".join(str(x) for x in (h.get("target_tfs") or [])[:4])
+        ehint = str(h.get("exit_hint") or "")[:80]
+        refs = ",".join(str(x) for x in (h.get("paper_refs") or [])[:3])
+        extra = []
+        if data_n:
+            extra.append(f"data={data_n}")
+        if tfs:
+            extra.append(f"tfs={tfs}")
+        if ehint:
+            extra.append(f"exit={ehint}")
+        if refs:
+            extra.append(f"refs={refs}")
+        meta = (" | " + " | ".join(extra)) if extra else ""
+        lines.append(f"- [{hid}] {topic}: {hyp}{meta}")
+    if not lines:
+        return ""
+    return (
+        "【研究假设注册表（优先将高价值假设实现为可验证信号）】\n"
+        "可将其中 1 条假设实现为新文件 `agent/signals_custom/<name>.py`：\n"
+        "可使用现代 8 参签名 `def signal(closes, highs, lows, volumes, taker_delta, cvd_norm, p, aux=None):`"
+        "（当 `aux` 为 dict 时安全读取 `aux.get(\"funding\")`、`aux.get(\"utc_hour\")`、`aux.get(\"btc_ret\")`；缺省时安全降级），"
+        "返回与 closes 等长的 -1/0/1 列表。\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
+def _close_hypothesis_signals(cycle) -> list:
+    """检查已有编译通过的 signals_custom 信号文件，将对应假设推进为 testing。"""
+    marked = []
+    try:
+        import hypothesis_registry as _hr
+        reg = _hr.load_registry()
+        sig_dir = os.path.join(AGENT_DIR, "signals_custom")
+        if not reg or not os.path.isdir(sig_dir):
+            return marked
+        for h in reg:
+            if not isinstance(h, dict) or h.get("status") not in ("proposed", "implementing"):
+                continue
+            cands = []
+            sig_file = str(h.get("signal_file") or "").strip()
+            if sig_file:
+                cands.append(Path(sig_file).stem)
+            for fac in (h.get("factors") or []):
+                fs = str(fac or "").strip().split("@", 1)[0]
+                if fs:
+                    cands.append(Path(fs).stem)
+            hid = str(h.get("id") or "").strip()
+            if hid:
+                cands.append(hid)
+            topic = str(h.get("topic") or "").strip()
+            if topic:
+                cands.append(slugify(topic))
+                snake = re.sub(r"[^a-zA-Z0-9_]+", "_", topic).strip("_").lower()
+                if snake:
+                    cands.append(snake)
+            seen = set()
+            for cand in cands:
+                if not cand or cand in seen:
+                    continue
+                seen.add(cand)
+                fname = cand if cand.endswith(".py") else f"{cand}.py"
+                fpath = os.path.join(sig_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                try:
+                    with open(fpath, encoding="utf-8") as fh:
+                        src = fh.read()
+                    if "def signal(" not in src:
+                        continue
+                    compile(src, fpath, "exec")
+                except (OSError, SyntaxError):
+                    continue
+                _hr.mark_testing(hid, signal_file=fname, cycle=int(cycle or 0))
+                marked.append(hid)
+                break
+    except Exception as _he:  # noqa: BLE001
+        log.warning("假设注册表信号结算异常: %s", _he)
+    return marked
+
+
 def close_implemented_cards(cycle):
     """把"文件已存在且可编译"的待办卡标记为已实现（在 run 开头结算上一轮成果）。"""
+    _close_hypothesis_signals(cycle)
     try:  # D134 T8 on 模式：running factor 工单 → 文件可编译即 report(done)
         import tickets_adapters as _ta
         if _ta.on_enabled():
@@ -103,7 +238,8 @@ def close_implemented_cards(cycle):
             return done
     except Exception:  # noqa: BLE001 —— on 模式失败回落旧队列
         pass
-    q = read_json(IMPLEMENT_QUEUE, [])
+    qpath = _implement_queue_path()
+    q = read_json(qpath, [])
     if not isinstance(q, list):
         return []
     done = []
@@ -128,7 +264,7 @@ def close_implemented_cards(cycle):
         c["implemented_cycle"] = cycle
         done.append(name)
     if done:
-        write_json_atomic(IMPLEMENT_QUEUE, q)
+        write_json_atomic(qpath, q)
         log.info("因子实现工单结算: %s", ",".join(done))
     return done
 # D-060（2026-09-23 用户令「改码层有个glm5.3flash，一天内只允许调用一次」）：
@@ -1165,9 +1301,19 @@ def run(state, ctx):
                 "digest": "日闸(D-060)：本日已调用一次执行器，本轮零改动", "changed": []}
     # D-130h：先结算上一轮被实现的因子卡片，再取待实现卡片。
     # 空队列时 cblock=""（不污染 prompt）；结算只写 implement_queue.json，不碰代码。
+    try:
+        prune_stale_implement_queue(state.get("cycle", 0))
+    except Exception as _pe:  # noqa: BLE001
+        log.warning("清理过期因子实现工单失败: %s", _pe)
     implemented_cards = close_implemented_cards(state.get("cycle"))
     cards = _pending_cards()
     cblock = cards_block(cards)
+    hyp_block = ""
+    try:
+        import hypothesis_registry as _hr
+        hyp_block = hypotheses_block(_hr.next_proposed(limit=3))
+    except Exception as _he:  # noqa: BLE001
+        log.warning("读取研究假设注册表失败: %s", _he)
     # S2 第四道闸（改前基线，fail-closed）：**测不出来就不改码**。
     # 位置刻意在「消耗日闸之前」——探针不是 LLM 调用，探测失败不该烧掉本日唯一一次预算；
     # 也在快照/落盘之前——基线不可用时一个字节都不该动。
@@ -1249,7 +1395,7 @@ def run(state, ctx):
         task = (
             f"董事会已拍板以下方向，请理解并落实其中**一处最小可行**的代码改进。\n"
             f"{orders_block}"
-            f"{hotfix_block}{cblock}"
+            f"{hotfix_block}{cblock}{hyp_block}"
             f"【董事会方向（来自 DECISIONS.md）】\n{dir_text}\n\n"
             f"{hist_block}"
             f"【执行纪律】\n"
@@ -1266,7 +1412,7 @@ def run(state, ctx):
         task = (
             f"做一次系统级审视并落实**一处最小可行**的代码改进（修 bug / 调 prompt / 优化指标）。\n"
             f"{orders_block}"
-            f"{hotfix_block}{cblock}"
+            f"{hotfix_block}{cblock}{hyp_block}"
             f"{hist_block}"
             f"当前运行状态: cycle={state.get('cycle')} G={state.get('generation')} "
             f"种群={state.get('population_size', 0)} 已验证={state.get('validated_count', 0)} "

@@ -550,6 +550,13 @@ def run(state, ctx):
         next_node = "audit"  # D-004 supervisor 低频批量审计（每日一次）
     else:
         next_node = "strategy"
+        try:
+            import hypothesis_registry as _hr
+            if _hr.needs_research_refresh():
+                next_node = "learn"
+                log.info("evolve: research refresh needed -> routing next_node='learn' (cycle=%s)", cyc)
+        except Exception as _e:  # noqa: BLE001
+            log.warning("hypothesis_registry.needs_research_refresh check failed (non-fatal): %s", _e)
     state["generation"] += 1
     state["cycle"] += 1
     state["errors"] = {}
@@ -596,6 +603,19 @@ def run(state, ctx):
                      f"/不可交付{_c.get('undeliverable', 0)})")
     except Exception as _e:  # noqa: BLE001
         log.warning("archive snapshot failed (non-fatal): %s", _e)
+
+    # D-145 P2/P3: 同步假设注册表 + 合成已验证组合正交报告（独立 try/except，绝不阻断 evolve）
+    try:
+        import hypothesis_registry as _hr
+        _hr.sync_cycle(state, pop, newly_validated, rejected)
+    except Exception as _e:  # noqa: BLE001
+        log.warning("hypothesis_registry.sync_cycle failed (non-fatal): %s", _e)
+
+    try:
+        import portfolio_engine as _pe
+        _pe.evaluate_validated_portfolio(pop, state)
+    except Exception as _e:  # noqa: BLE001
+        log.warning("portfolio_engine.evaluate_validated_portfolio failed (non-fatal): %s", _e)
 
     return {"node": "evolve", "next": next_node,
             "digest": (f"种群{len(pop)}/已验证{state['validated_count']}/退役{len(retired)}; "

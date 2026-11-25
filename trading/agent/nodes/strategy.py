@@ -177,7 +177,7 @@ def spec_key(s: Dict[str, Any]) -> Tuple:
                 "confirm_pct", "confirm_max_wait",
                 "breakeven_r", "ignore_signal_exit", "max_hold_bars",
             )
-        )
+        ) + (str(p.get("event_gate") or ""),)
         return (tpl, sym, tf, tuple(f_tuples), method, th, gate, sl, tp, trail, cq, _ext)
     try:
         ps = tuple(sorted((k, round(float(v), 10)) for k, v in p.items()))
@@ -327,6 +327,9 @@ def _normalize(proposal: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             norm_p[_ok] = params._clamp(p[_ok], _lo, _hi, _t is int)
     if template == "factor_consensus" and "consensus_q" in p:
         norm_p["consensus_q"] = params._clamp(p["consensus_q"], 0.05, 1.0, False)
+    _eg = proposal.get("event_gate") if isinstance(proposal.get("event_gate"), str) else p.get("event_gate")
+    if isinstance(_eg, str) and _eg in getattr(params, "VALID_EVENT_GATES", ()):
+        norm_p["event_gate"] = _eg
 
     # D-137（A4）：出场坐标系互斥的**唯一入口保证**。撮合层 `backtest_lib:1406-1408`
     # 在 ATR 键 > 0 时**无条件覆盖**固定 sl/tp/trail ⇒ 并存时固定侧永不生效。此前只在
@@ -875,7 +878,13 @@ _FALLBACK_FACTOR_POOL = [
 ]
 
 _STRUCTURAL_BUILTIN_FACTORS: Tuple[str, ...] = (
-    "funding_crowding", "funding_momentum", "session_open_drift", "btc_lead_lag",
+    "funding_crowding",
+    "funding_momentum",
+    "session_open_drift",
+    "btc_lead_lag",
+    "pair_spread_zscore",
+    "oi_price_divergence",
+    "basis_mean_reversion",
 )
 _MAX_HOLD_BY_TF: Dict[str, int] = {"5m": 144, "15m": 96, "1h": 72, "4h": 36, "1d": 24}
 _BREAKEVEN_R_BAND: Tuple[float, ...] = (1.0, 1.2, 1.5)
@@ -1671,6 +1680,8 @@ def _steer_consensus_15m(
         _pair_pool = _pair_pool[_rot:] + _pair_pool[:_rot]
     _triple_pool: Optional[List[List[str]]] = None
     _multidim = len(tfs_list) > 1 or len(tpl_list) > 1
+    _prod_multitf_eg = tfs is not None and tuple(tfs) == _STEER_MULTITF_SCHEDULE
+    _event_gates = ("session_open", "funding_extreme", "pair_divergence", "vol_breakout")
 
     for i in range(max_specs):
         tf = tfs_list[i % len(tfs_list)]
@@ -1770,6 +1781,8 @@ def _steer_consensus_15m(
         }
         if tpl == "factor_consensus":
             _params["consensus_q"] = cq
+        if _prod_multitf_eg and (i % 4 == 3):
+            _params["event_gate"] = _event_gates[(i // 4) % len(_event_gates)]
 
         _cq_tag = f"|cq={cq}" if tpl == "factor_consensus" else ""
         spec = {
@@ -2765,6 +2778,72 @@ def _zero_guard_fallback_specs(cycle: int, syms: List[str]) -> List[Dict[str, An
     return out
 
 
+def _apply_hypothesis_budget(specs: List[Dict[str, Any]], cycle: int = 0) -> List[Dict[str, Any]]:
+    """P3 anti-DSR hypothesis budget: drop specs whose constituent factors are ALL falsified
+    or whose hypothesis/rationale explicitly matches a falsified mechanism (fail-safe guard)."""
+    if not specs:
+        return list(specs or [])
+    try:
+        import hypothesis_registry as _hr
+        info = _hr.falsified_factors_and_mechanisms() or {}
+    except Exception as e:  # noqa: BLE001
+        return _degrade("hypothesis_budget", e, "keep_all_specs", list(specs))
+
+    falsified_factors = {
+        str(f).split("@")[0].strip().lower()
+        for f in (info.get("factors") or ())
+        if str(f).strip()
+    }
+    falsified_mechs = {
+        str(m).strip().lower()
+        for m in (info.get("mechanisms") or ())
+        if str(m).strip()
+    }
+    if not falsified_factors and not falsified_mechs:
+        return list(specs)
+
+    kept: List[Dict[str, Any]] = []
+    dropped = 0
+    for s in specs:
+        if not isinstance(s, dict):
+            continue
+        p = s.get("params") or {}
+        f_list = p.get("factors") or []
+        f_names = [
+            str(f.get("name") or "").split("@")[0].strip().lower()
+            for f in f_list
+            if isinstance(f, dict) and str(f.get("name") or "").strip()
+        ]
+        all_factors_falsified = bool(f_names) and bool(falsified_factors) and all(
+            fn in falsified_factors for fn in f_names
+        )
+        hyp_text = " ".join([
+            str(s.get("microstructural_hypothesis") or ""),
+            str(s.get("rationale") or ""),
+            str(s.get("mechanism") or ""),
+        ]).strip().lower()
+        mech_hit = bool(hyp_text) and any(
+            len(m) >= 6 and m in hyp_text for m in falsified_mechs
+        )
+        if all_factors_falsified or mech_hit:
+            dropped += 1
+            continue
+        kept.append(s)
+
+    if not kept:
+        log.warning(
+            "hypothesis_budget: filtering would empty batch (%d specs, cycle=%s), keeping original specs (fail-safe)",
+            len(specs), cycle,
+        )
+        return list(specs)
+    if dropped > 0:
+        log.info(
+            "hypothesis_budget: dropped %d falsified specs (%d -> %d, cycle=%s)",
+            dropped, len(specs), len(kept), cycle,
+        )
+    return kept
+
+
 def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
     # D-063（2026-09-25 用户令「实现墓碑标记，停止失败族群继演化」）执行点。
     # 为什么挂在 strategy 而不是 evolve：evolve.py 属 20 禁区不可改；而 strategy
@@ -3079,6 +3158,7 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
     if _before != len(_uniq):
         log.info("结构合规过滤：%d → %d 个候选（剔除结构性退化组合，见 funnel 日志）",
                  _before, len(_uniq))
+    _uniq = _apply_hypothesis_budget(_uniq, cycle=_cycle)
     specs = _apply_spec_cap(_uniq, cycle=_cycle, syms=_syms)
     # D-131：analyze 的机器动作在此生效（隔离 => 丢弃；权重 => ±0.1 后归一）
     specs, _aa_stats = _apply_analysis_actions(specs, _cycle)

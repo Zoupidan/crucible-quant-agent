@@ -319,6 +319,23 @@ def _collect_materials(state):
     except Exception as e:  # noqa: BLE001
         mats["factor_inventory_error"] = repr(e)[:200]
 
+    evo_dir = _evolution_dir()
+    try:
+        import hypothesis_registry
+        mats["hypothesis_summary"] = hypothesis_registry.registry_summary(
+            path=evo_dir / "hypothesis_registry.json"
+        )
+    except Exception as e:  # noqa: BLE001
+        mats["hypothesis_summary_error"] = repr(e)[:200]
+
+    try:
+        import portfolio_engine
+        mats["portfolio_digest"] = portfolio_engine.portfolio_digest(
+            path=evo_dir / "portfolio_report.json"
+        )
+    except Exception as e:  # noqa: BLE001
+        mats["portfolio_digest_error"] = repr(e)[:200]
+
     try:
         import daily_report
         mats["past_24h_stats"] = daily_report.get_past_24h_stats(state)

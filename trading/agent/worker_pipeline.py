@@ -189,6 +189,9 @@ _STRUCTURAL_NON_OHLCV_CATALOG = (
     "funding_momentum",
     "session_open_drift",
     "btc_lead_lag",
+    "pair_spread_zscore",
+    "oi_price_divergence",
+    "basis_mean_reversion",
 )
 
 
@@ -202,7 +205,7 @@ def _build_shared_epoch_prefix(state: Dict[str, Any]) -> Tuple[str, List[str]]:
         log.warning("Worker epoch_pool_and_delta fallback to CORE_FACTOR_POOL: %s", e)
         _pool = "- " + ", ".join(f["name"] for f in CORE_FACTOR_POOL[:20]) + "\n"
     structural_line = (
-        "- 内建非OHLCV结构因子(4个可选，严格因果): "
+        f"- 内建非OHLCV结构因子({len(_STRUCTURAL_NON_OHLCV_CATALOG)}个可选，严格因果): "
         + ", ".join(_STRUCTURAL_NON_OHLCV_CATALOG)
         + "\n"
     )
@@ -330,17 +333,43 @@ def _step_mine_features(state: Dict[str, Any], distilled_rules: str) -> List[Dic
         f"⛔ 本 Epoch 新增烧透禁用因子（禁止提名）: {', '.join(delta_burned)}\n\n"
         if delta_burned else ""
     )
+    falsified_block = ""
+    try:
+        import hypothesis_registry as _hr
+        _f_info = _hr.falsified_factors_and_mechanisms() or {}
+        _f_facs = sorted(str(x) for x in (_f_info.get("factors") or ()) if str(x).strip())[:10]
+        _f_mechs = sorted(str(x) for x in (_f_info.get("mechanisms") or ()) if str(x).strip())[:5]
+        _f_topics = [str(x) for x in (_f_info.get("topics") or ()) if str(x).strip()][:5]
+        _f_parts = []
+        if _f_facs:
+            _f_parts.append("已证伪因子=" + ", ".join(_f_facs))
+        if _f_mechs:
+            _f_parts.append("已证伪机制=" + "; ".join(_f_mechs))
+        elif _f_topics:
+            _f_parts.append("已证伪主题=" + "; ".join(_f_topics))
+        if _f_parts:
+            falsified_block = (
+                "⛔ 【已证伪方向避让（勿重复试错，节省 DSR 试次预算）】: "
+                + " | ".join(_f_parts)
+                + "\n\n"
+            )
+    except Exception as e:  # noqa: BLE001
+        log.warning("AlphaMiner 读取已证伪方向失败(忽略): %s", e)
+
+    _cat_str = ", ".join(_STRUCTURAL_NON_OHLCV_CATALOG)
+    _cat_slash = " / ".join(_STRUCTURAL_NON_OHLCV_CATALOG)
     prompt = (
         shared_prefix
         + rules_block
         + briefs_block
         + delta_block
+        + falsified_block
         + "你是量化团队的【因子特征挖掘师 (Alpha Miner)】。\n"
         + "你的职责：为 Binance USDT-M 混合永续池（Crypto + TradFi 股票/ETF/大宗商品按 30 日成交额动态排序），"
-        + "从上方**已注册的真实因子库**与**4 个内建非 OHLCV 结构因子**（funding_crowding, funding_momentum, session_open_drift, btc_lead_lag）中筛选 3~4 个"
+        + f"从上方**已注册的真实因子库**与**{len(_STRUCTURAL_NON_OHLCV_CATALOG)} 个内建非 OHLCV 结构因子**（{_cat_str}）中筛选 3~4 个"
         + "具有经济学因果逻辑、正交性高的微观结构、跨资产/资金费率与量价因子。\n\n"
         + "【设计要求】:\n"
-        + "1. 重点选取非 OHLCV 结构特征（funding_crowding / funding_momentum / session_open_drift / btc_lead_lag）、"
+        + f"1. 重点选取非 OHLCV 结构特征（{_cat_slash}）、"
         + "能流吸收（CVD/Taker Delta）与波动率相变（Squeeze），避免重复挑选同一批纯 OHLCV 因子；\n"
         + "2. 避免传统自相关均线指标，强调因果驱动；\n"
         + "3. **严禁发明 factors 数组中的新因子名**（如 xxx_v1_v1）——factors[*].name 必须真实可加载；"
@@ -419,6 +448,7 @@ def _step_architect_combos(mined_factors: List[Dict[str, Any]], state: Dict[str,
         + "2. 周期 tf 优先选择 '1h' 或 '4h'，也可选 '15m'（仅在明确高频微结构逻辑时才用 '5m'）；\n"
         + "3. 每个组合必须包含 2~3 个不同家族的正交因子，权重总和归一化为 1.0；\n"
         + "4. 状态门控 state_gate：推荐 vol_expand (首选), trend_up, trend_down, 或 null；严禁 vol_squeeze；\n"
+        + "   可选事件门控 event_gate：可设为 'funding_extreme'、'session_open'、'pair_divergence'、'vol_breakout' 或 null/省略；\n"
         + "5. 门限 score_threshold 必须在 0.60 ~ 0.75 之间；可指定现代波段出场键："
         + "sl_atr (1.0~3.0)、tp_atr (3.0~9.0)、trail_atr (1.5~4.0)、breakeven_r (0.8~2.0)、ignore_signal_exit (0或1)、max_hold_bars (24~96)；\n"
         + "6. **因子名必须严格照抄上方【本轮 AlphaMiner 筛出底层因子】中的原文**，严禁改写或发明新名。\n\n"
@@ -829,6 +859,13 @@ def _mechanic_harden(raw_prop: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             raw_params["consensus_q"] = p_dict.get("consensus_q")
         if p_dict.get("direction_mode"):
             raw_params["direction_mode"] = p_dict.get("direction_mode")
+        _raw_eg = p_dict.get("event_gate")
+        if _raw_eg is None or _raw_eg == "":
+            _raw_eg = raw_prop.get("event_gate")
+        if isinstance(_raw_eg, str):
+            _raw_eg = _raw_eg.strip()
+            if _raw_eg in getattr(params, "VALID_EVENT_GATES", ()):
+                raw_params["event_gate"] = _raw_eg
         norm_params = params.normalize(template, raw_params)
         if not norm_params or not norm_params.get("factors"):
             return None

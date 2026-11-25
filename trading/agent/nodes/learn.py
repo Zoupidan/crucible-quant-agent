@@ -927,12 +927,27 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
     bpath.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(bpath, merged)
     log.info("外部研究简报更新: 新增 %d 条, 留存 %d 条 (source=%s)", len(new_briefs), len(merged), src_tag)
-    return {
+    reg_added: Optional[int] = None
+    try:
+        import hypothesis_registry as _hr
+        reg_res = _hr.ingest_from_sources(
+            cycle=int((state or {}).get("cycle") or 0),
+            research_briefs_path=bpath,
+            worker_hypotheses_path=_worker_hypotheses_path(),
+            audit_path=(Path(D_EVOLUTION) / "audit.json") if D_EVOLUTION != _IMPORT_D_EVOLUTION else None,
+        )
+        reg_added = int(reg_res.get("added") or 0)
+    except Exception as e:  # noqa: BLE001
+        log.warning("假设注册表入库失败: %s: %s", type(e).__name__, e)
+    res: Dict[str, Any] = {
         "status": "ok",
         "added": len(new_briefs),
         "total": len(merged),
         "drained_worker_hypotheses": len(worker_hyps),
     }
+    if reg_added is not None:
+        res["registry_added"] = reg_added
+    return res
 
 
 def _pick_topic(state: Dict[str, Any]) -> str:

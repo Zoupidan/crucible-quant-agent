@@ -680,12 +680,24 @@ def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, An
         eb_file = Path(p.get("engineering_briefs_file") or (ev_dir / "engineering_briefs.json"))
         return ceo_review.load_engineering_briefs(path=eb_file, top=3)
 
+    def _read_hypothesis_summary() -> Dict[str, Any]:
+        import hypothesis_registry
+        reg_file = Path(p.get("hypothesis_registry_file") or (ev_dir / "hypothesis_registry.json"))
+        return hypothesis_registry.registry_summary(path=reg_file)
+
+    def _read_portfolio_digest() -> str:
+        import portfolio_engine
+        rep_file = Path(p.get("portfolio_report_file") or (ev_dir / "portfolio_report.json"))
+        return portfolio_engine.portfolio_digest(path=rep_file)
+
     return {
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "state": state_summary,
         "recent_6h": recent_6h,
         "stats": stats_summary,
         "relax_ladder": ladder_summary,
+        "hypothesis_summary": _safe_section(_read_hypothesis_summary, "hypothesis_summary", errors, {}),
+        "portfolio_digest": _safe_section(_read_portfolio_digest, "portfolio_digest", errors, ""),
         "pending_board_requests": pending_board,
         "pending_zone_proposals": _safe_section(_read_zone_proposals, "zone_proposals", errors, []),
         "active_hotfixes": _safe_section(_read_active_hotfixes, "active_hotfixes", errors, []),

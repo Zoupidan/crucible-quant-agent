@@ -48,6 +48,25 @@ log = logging.getLogger("factor_combo")
 # 附近）也要引用它，而那处在 §7 之前。
 MULTIFACTOR_TEMPLATES = ("factor_combo", "factor_rank", "factor_consensus")
 
+VALID_EVENT_GATES = frozenset((
+    "funding_extreme",
+    "session_open",
+    "pair_divergence",
+    "vol_breakout",
+))
+
+_PAIR_BENCHMARKS = {
+    "ETHUSDT": "BTCUSDT",
+    "SOLUSDT": "ETHUSDT",
+    "BNBUSDT": "BTCUSDT",
+    "DOGEUSDT": "BTCUSDT",
+    "LINKUSDT": "ETHUSDT",
+    "XAGUSDT": "XAUUSDT",
+    "XAUUSDT": "BTCUSDT",
+    "NVDAUSDT": "QQQUSDT",
+    "QQQUSDT": "SPYUSDT",
+}
+
 
 # ==============================================================================
 # 1.4 Tier-2 内容寻址缓存（UPGRADE v5.0 §2.5.2 / ComfyUI 式脏节点惰性求值）
@@ -87,6 +106,9 @@ def clear_factor_caches() -> None:
     _FACTOR_CACHE.clear()
     _NORM_FACTOR_CACHE.clear()
     _BTC_SERIES_CACHE.clear()
+    _REF_SERIES_CACHE.clear()
+    _FLOW_SERIES_CACHE.clear()
+    _BASIS_SERIES_CACHE.clear()
 
 
 def _rows_aux_fingerprint(rows: Sequence[Dict[str, Any]]) -> tuple:
@@ -179,6 +201,9 @@ def _cached_market_states(
 _FUNDING_PERIOD_S = 8 * 3600
 _FUNDING_CACHE: Dict[str, List[Tuple[int, float]]] = {}
 _BTC_SERIES_CACHE: Dict[Tuple[str, str], List[Tuple[int, float]]] = {}
+_REF_SERIES_CACHE: Dict[Tuple[str, str, str], List[Tuple[int, float]]] = {}
+_FLOW_SERIES_CACHE: Dict[Tuple[str, str, str, str], List[Tuple[int, float]]] = {}
+_BASIS_SERIES_CACHE: Dict[Tuple[str, str], List[Tuple[int, float]]] = {}
 _TF_SECONDS = (
     ("1m", 60),
     ("5m", 300),
@@ -209,6 +234,28 @@ def _crypto_perp_dir() -> str:
     except Exception:
         pass
     return os.path.join("data", "crypto_perp")
+
+
+def _flow_dir() -> str:
+    try:
+        import config
+        d = getattr(config, "D_DATA", None)
+        if d:
+            return os.path.join(str(d), "flow")
+    except Exception:
+        pass
+    return os.path.join("data", "flow")
+
+
+def _basis_dir() -> str:
+    try:
+        import config
+        d = getattr(config, "D_DATA", None)
+        if d:
+            return os.path.join(str(d), "basis", "4h")
+    except Exception:
+        pass
+    return os.path.join("data", "basis", "4h")
 
 
 def _epoch_of(ts):
@@ -596,11 +643,339 @@ def btc_lead_lag(closes, params=None, rows=None):
     return out
 
 
+def _load_ref_series(symbol: str, tf: str) -> List[Tuple[int, float]]:
+    """Load cached reference asset bars from local crypto_perp/{tf}/{symbol}.csv (zero network)."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return []
+    base_dir = _crypto_perp_dir()
+    ckey = (base_dir, tf, sym)
+    if ckey in _REF_SERIES_CACHE:
+        return _REF_SERIES_CACHE[ckey]
+    import csv as _csv
+    out: List[Tuple[int, float]] = []
+    try:
+        path = os.path.join(base_dir, tf, f"{sym}.csv")
+        with open(path, encoding="utf-8") as fh:
+            out = _parse_btc_rows(list(_csv.DictReader(fh)))
+    except OSError:
+        out = []
+    _REF_SERIES_CACHE[ckey] = out
+    return out
+
+
+def pair_spread_zscore(closes, params=None, rows=None):
+    """Strictly causal rolling z-score of log(close_sym / close_ref) over `lookback` bars.
+
+    Gracefully returns [0.0] * n if sym == ref_sym, ref cache missing, or coverage < 80%.
+    """
+    n = len(closes or [])
+    if not n:
+        return []
+    p = dict(params or {})
+    sym = str(p.get("_symbol") or "").strip().upper()
+    ref_sym = str(p.get("_ref_symbol") or _PAIR_BENCHMARKS.get(sym, "BTCUSDT")).strip().upper()
+    if not rows or (sym and sym == ref_sym):
+        return [0.0] * n
+    try:
+        lookback = max(3, min(240, int(p.get("lookback", 24))))
+    except (TypeError, ValueError):
+        lookback = 24
+
+    tf_raw = str(p.get("_tf") or "").strip().lower()
+    valid_tfs = {name for name, _ in _TF_SECONDS}
+    tf = tf_raw if tf_raw in valid_tfs else _infer_tf_from_rows(rows, default="1h")
+
+    if p.get("_ref_rows") is not None:
+        ref_series = _parse_btc_rows(p.get("_ref_rows"))
+    else:
+        ref_series = _load_ref_series(ref_sym, tf)
+    if not ref_series:
+        return [0.0] * n
+
+    import bisect as _bi
+    ref_ts = [t for t, _ in ref_series]
+    ref_cl = [c for _, c in ref_series]
+    tf_sec = dict(_TF_SECONDS).get(tf, 3600)
+    max_stale_s = max(tf_sec * 4, 3600)
+
+    out = [0.0] * n
+    spreads: List[Optional[float]] = [None] * n
+    win_sum = 0.0
+    win_sq = 0.0
+    win_cnt = 0
+    covered = 0
+    min_cnt = max(3, lookback // 2)
+
+    for i in range(min(n, len(rows))):
+        r = rows[i]
+        t_i = _epoch_of(r.get("ts")) if isinstance(r, dict) else None
+        c_i = float(closes[i])
+        sp: Optional[float] = None
+        if t_i is not None and c_i > 0:
+            k = _bi.bisect_right(ref_ts, t_i) - 1
+            if k >= 0 and (t_i - ref_ts[k]) <= max_stale_s and ref_cl[k] > 0:
+                sp = math.log(c_i / ref_cl[k])
+                covered += 1
+
+        spreads[i] = sp
+        if sp is not None:
+            win_sum += sp
+            win_sq += sp * sp
+            win_cnt += 1
+        if i >= lookback:
+            old_sp = spreads[i - lookback]
+            if old_sp is not None:
+                win_sum -= old_sp
+                win_sq -= old_sp * old_sp
+                win_cnt -= 1
+
+        if sp is not None and i >= lookback - 1 and win_cnt >= min_cnt:
+            m = win_sum / win_cnt
+            var = max(0.0, win_sq / win_cnt - m * m)
+            std = math.sqrt(var)
+            if std > 1e-8:
+                out[i] = max(-10.0, min(10.0, (sp - m) / std))
+
+    if covered < 0.8 * n:
+        return [0.0] * n
+    return out
+
+
+def _parse_flow_rows(raw_rows: Sequence[Dict[str, Any]], kind: str = "oi") -> List[Tuple[int, float]]:
+    out: List[Tuple[int, float]] = []
+    keys = ("oi", "sumOpenInterest", "open_interest", "oi_value") if kind == "oi" else (kind,)
+    for row in raw_rows or ():
+        if not isinstance(row, dict):
+            continue
+        t = _epoch_of(row.get("ts"))
+        if t is None:
+            continue
+        raw_v = None
+        for k in keys:
+            if row.get(k) not in (None, ""):
+                raw_v = row.get(k)
+                break
+        if raw_v is None:
+            continue
+        try:
+            v = float(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and math.isfinite(v):
+            out.append((t, v))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _load_flow_series(symbol: str, kind: str = "oi", tf: str = "1h") -> List[Tuple[int, float]]:
+    """Load cached flow series from local data/flow/{kind}/{tf}/{symbol}.csv (zero network)."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return []
+    base_dir = _flow_dir()
+    ckey = (base_dir, kind, tf, sym)
+    if ckey in _FLOW_SERIES_CACHE:
+        return _FLOW_SERIES_CACHE[ckey]
+    import csv as _csv
+    out: List[Tuple[int, float]] = []
+    try:
+        path = os.path.join(base_dir, kind, tf, f"{sym}.csv")
+        with open(path, encoding="utf-8") as fh:
+            out = _parse_flow_rows(list(_csv.DictReader(fh)), kind=kind)
+    except OSError:
+        out = []
+    _FLOW_SERIES_CACHE[ckey] = out
+    return out
+
+
+def oi_price_divergence(closes, params=None, rows=None):
+    """Strictly causal price-return minus OI-return divergence: price_ret - oi_ret.
+
+    Gracefully returns [0.0] * n if OI series is missing or coverage < 50%.
+    """
+    n = len(closes or [])
+    if not n:
+        return []
+    p = dict(params or {})
+    if not rows:
+        return [0.0] * n
+    sym = str(p.get("_symbol") or "").strip().upper()
+    try:
+        lookback = max(2, min(120, int(p.get("lookback", 12))))
+    except (TypeError, ValueError):
+        lookback = 12
+
+    tf_raw = str(p.get("_tf") or "").strip().lower()
+    valid_tfs = {name for name, _ in _TF_SECONDS}
+    tf = tf_raw if tf_raw in valid_tfs else _infer_tf_from_rows(rows, default="1h")
+
+    if p.get("_oi_rows") is not None:
+        oi_series = _parse_flow_rows(p.get("_oi_rows"), kind="oi")
+    elif sym:
+        oi_series = _load_flow_series(sym, "oi", tf)
+    else:
+        oi_series = []
+    if not oi_series:
+        return [0.0] * n
+
+    import bisect as _bi
+    oi_ts = [t for t, _ in oi_series]
+    oi_vals = [v for _, v in oi_series]
+    tf_sec = dict(_TF_SECONDS).get(tf, 3600)
+    max_stale_s = max(tf_sec * 4, 3600)
+
+    out = [0.0] * n
+    covered = 0
+    for i in range(min(n, len(rows))):
+        r = rows[i]
+        t_i = _epoch_of(r.get("ts")) if isinstance(r, dict) else None
+        if t_i is None:
+            continue
+        k = _bi.bisect_right(oi_ts, t_i) - 1
+        if k < 0 or (t_i - oi_ts[k]) > max_stale_s:
+            continue
+        covered += 1
+        if i >= lookback:
+            r_prev = rows[i - lookback]
+            t_prev = _epoch_of(r_prev.get("ts")) if isinstance(r_prev, dict) else None
+            if t_prev is None:
+                continue
+            k_prev = _bi.bisect_right(oi_ts, t_prev) - 1
+            c_now = float(closes[i])
+            c_prev = float(closes[i - lookback])
+            if k_prev >= 0 and oi_vals[k_prev] > 0 and c_now > 0 and c_prev > 0:
+                price_ret = c_now / c_prev - 1.0
+                oi_ret = oi_vals[k] / oi_vals[k_prev] - 1.0
+                diff = price_ret - oi_ret
+                if math.isfinite(diff):
+                    out[i] = max(-10.0, min(10.0, diff))
+
+    if covered < 0.5 * n:
+        return [0.0] * n
+    return out
+
+
+def _parse_basis_rows(raw_rows: Sequence[Dict[str, Any]]) -> List[Tuple[int, float]]:
+    out: List[Tuple[int, float]] = []
+    for row in raw_rows or ():
+        if not isinstance(row, dict):
+            continue
+        t = _epoch_of(row.get("ts"))
+        raw_v = row.get("basis_pct")
+        if t is None or raw_v in (None, ""):
+            continue
+        try:
+            v = float(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(v):
+            out.append((t, v))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _load_basis_series(symbol: str) -> List[Tuple[int, float]]:
+    """Load cached basis series from local data/basis/4h/{symbol}.csv (zero network)."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return []
+    base_dir = _basis_dir()
+    ckey = (base_dir, sym)
+    if ckey in _BASIS_SERIES_CACHE:
+        return _BASIS_SERIES_CACHE[ckey]
+    import csv as _csv
+    out: List[Tuple[int, float]] = []
+    try:
+        path = os.path.join(base_dir, f"{sym}.csv")
+        with open(path, encoding="utf-8") as fh:
+            out = _parse_basis_rows(list(_csv.DictReader(fh)))
+    except OSError:
+        out = []
+    _BASIS_SERIES_CACHE[ckey] = out
+    return out
+
+
+def basis_mean_reversion(closes, params=None, rows=None):
+    """Strictly causal rolling z-score of `basis_pct` over `lookback` causal observations.
+
+    Gracefully returns [0.0] * n if basis series is missing or coverage < 50%.
+    """
+    n = len(closes or [])
+    if not n:
+        return []
+    p = dict(params or {})
+    if not rows:
+        return [0.0] * n
+    sym = str(p.get("_symbol") or "").strip().upper()
+    try:
+        lookback = max(3, min(120, int(p.get("lookback", 12))))
+    except (TypeError, ValueError):
+        lookback = 12
+
+    tf_raw = str(p.get("_tf") or "").strip().lower()
+    valid_tfs = {name for name, _ in _TF_SECONDS}
+    tf = tf_raw if tf_raw in valid_tfs else _infer_tf_from_rows(rows, default="4h")
+
+    if p.get("_basis_rows") is not None:
+        basis_series = _parse_basis_rows(p.get("_basis_rows"))
+    elif sym:
+        basis_series = _load_basis_series(sym)
+    else:
+        basis_series = []
+    if not basis_series:
+        return [0.0] * n
+
+    import bisect as _bi
+    basis_ts = [t for t, _ in basis_series]
+    basis_vals = [v for _, v in basis_series]
+    m_len = len(basis_vals)
+    pref_sum = [0.0] * (m_len + 1)
+    pref_sq = [0.0] * (m_len + 1)
+    for idx_b, bv in enumerate(basis_vals):
+        pref_sum[idx_b + 1] = pref_sum[idx_b] + bv
+        pref_sq[idx_b + 1] = pref_sq[idx_b] + bv * bv
+
+    tf_sec = dict(_TF_SECONDS).get(tf, 14400)
+    max_stale_s = max(4 * 14400, tf_sec * 4)
+    min_cnt = min(lookback, max(3, lookback // 2))
+
+    out = [0.0] * n
+    covered = 0
+    for i in range(min(n, len(rows))):
+        r = rows[i]
+        t_i = _epoch_of(r.get("ts")) if isinstance(r, dict) else None
+        if t_i is None:
+            continue
+        k = _bi.bisect_right(basis_ts, t_i) - 1
+        if k < 0 or (t_i - basis_ts[k]) > max_stale_s:
+            continue
+        covered += 1
+        cnt = min(lookback, k + 1)
+        if cnt >= min_cnt:
+            lo_idx = k + 1 - cnt
+            s = pref_sum[k + 1] - pref_sum[lo_idx]
+            sq = pref_sq[k + 1] - pref_sq[lo_idx]
+            m = s / cnt
+            var = max(0.0, sq / cnt - m * m)
+            std = math.sqrt(var)
+            if std > 1e-8:
+                z = (basis_vals[k] - m) / std
+                out[i] = max(-10.0, min(10.0, z))
+
+    if covered < 0.5 * n:
+        return [0.0] * n
+    return out
+
+
 _BUILTIN_FACTORS: Dict[str, Callable[..., Any]] = {
     "funding_crowding": funding_crowding,
     "funding_momentum": funding_momentum,
     "session_open_drift": session_open_drift,
     "btc_lead_lag": btc_lead_lag,
+    "pair_spread_zscore": pair_spread_zscore,
+    "oi_price_divergence": oi_price_divergence,
+    "basis_mean_reversion": basis_mean_reversion,
 }
 
 
@@ -1434,30 +1809,52 @@ def compute_signals(
     ctx_sym = str(p.get("_symbol") or "").strip().upper()
     ctx_tf = str(p.get("_tf") or "").strip().lower()
     ctx_btc_rows = p.get("_btc_rows")
+    ctx_ref_rows = p.get("_ref_rows")
+    ctx_oi_rows = p.get("_oi_rows")
+    ctx_basis_rows = p.get("_basis_rows")
+    has_ctx_override = (
+        ctx_btc_rows is not None
+        or ctx_ref_rows is not None
+        or ctx_oi_rows is not None
+        or ctx_basis_rows is not None
+    )
     for f in factors:
         fname = str(f.get("name") or f.get("template") or "")
         f_call = f
-        if ctx_sym or ctx_tf or ctx_btc_rows is not None:
-            fp_sub = dict(f.get("params") or {})
+        f_raw_params = f.get("params") or {}
+        has_factor_override = any(
+            k in f_raw_params for k in ("_btc_rows", "_ref_rows", "_oi_rows", "_basis_rows")
+        )
+        if ctx_sym or ctx_tf or has_ctx_override:
+            fp_sub = dict(f_raw_params)
             if ctx_sym and "_symbol" not in fp_sub:
                 fp_sub["_symbol"] = ctx_sym
             if ctx_tf and "_tf" not in fp_sub:
                 fp_sub["_tf"] = ctx_tf
             if ctx_btc_rows is not None and "_btc_rows" not in fp_sub:
                 fp_sub["_btc_rows"] = ctx_btc_rows
+            if ctx_ref_rows is not None and "_ref_rows" not in fp_sub:
+                fp_sub["_ref_rows"] = ctx_ref_rows
+            if ctx_oi_rows is not None and "_oi_rows" not in fp_sub:
+                fp_sub["_oi_rows"] = ctx_oi_rows
+            if ctx_basis_rows is not None and "_basis_rows" not in fp_sub:
+                fp_sub["_basis_rows"] = ctx_basis_rows
             f_call = dict(f, params=fp_sub)
         try:
-            fp_json = json.dumps(f.get("params") or {}, sort_keys=True, default=str)
+            fp_json = json.dumps(f_raw_params, sort_keys=True, default=str)
         except (TypeError, ValueError):
-            fp_json = repr(f.get("params"))
+            fp_json = repr(f_raw_params)
         sym_tag = ctx_sym if fname in _BUILTIN_FACTORS else ""
-        tf_tag = ctx_tf if fname == "btc_lead_lag" else ""
+        tf_tag = ctx_tf if fname in (
+            "btc_lead_lag", "pair_spread_zscore", "oi_price_divergence", "basis_mean_reversion"
+        ) else ""
         fkey = (seq_fp, fname, fp_json, sym_tag, tf_tag)
-        series = None if ctx_btc_rows is not None else _cache_take(_FACTOR_CACHE, fkey)
+        skip_cache = has_ctx_override or has_factor_override
+        series = None if skip_cache else _cache_take(_FACTOR_CACHE, fkey)
         if series is None:
             series = compute_factor_series(f_call, rows, closes, highs, lows, volumes,
                                            row_fp=row_fp, aux_fp=aux_fp)
-            if len(series) == n and ctx_btc_rows is None:
+            if len(series) == n and not skip_cache:
                 _cache_store(_FACTOR_CACHE, fkey, series, _FACTOR_CACHE_MAXSIZE)
         if len(series) != n:
             # D-015 诚实失败：长度不符绝不补零/截断对齐（伪造 warmup 信号）
@@ -1518,10 +1915,111 @@ def compute_signals(
                 norm_matrix=norm_matrix,
             )
 
-    # ── 族无关后处理：D-026 持仓 → 方向模式 → 状态门 → 风控 ──────────────────
+    # ── 族无关后处理：D-026 持仓 → 方向模式 → 状态门 → 事件门 → 风控 ──────────
     return _post_synthesis(raw_signals, p, closes, highs, lows, volumes,
                            market_states=_cached_market_states(rows, closes,
-                                                               row_fp=row_fp, aux_fp=aux_fp))
+                                                               row_fp=row_fp, aux_fp=aux_fp),
+                           rows=rows)
+
+
+def _compute_event_gate_mask(
+    event_gate: str,
+    closes: Sequence[float],
+    highs: Optional[Sequence[float]],
+    lows: Optional[Sequence[float]],
+    rows: Optional[Sequence[Dict[str, Any]]],
+    p: Dict[str, Any],
+) -> List[bool]:
+    """Compute strictly causal boolean mask for opt-in `event_gate`."""
+    n = len(closes)
+    if not n:
+        return []
+    if event_gate == "session_open":
+        if not rows:
+            return [False] * n
+        open_hours = (0, 1, 7, 8, 13, 14)
+        mask = [False] * n
+        for i in range(min(n, len(rows))):
+            r = rows[i]
+            hr = _utc_hour_of(r.get("ts")) if isinstance(r, dict) else None
+            if hr in open_hours:
+                mask[i] = True
+        return mask
+
+    if event_gate == "funding_extreme":
+        abs_rates: Optional[List[float]] = None
+        try:
+            abs_rates = [abs(float(v)) for v in funding_crowding(closes, p, rows)]
+        except ValueError:
+            if rows and len(rows) >= n and all(
+                isinstance(r, dict) and r.get("funding_rate") not in (None, "")
+                for r in rows[:n]
+            ):
+                try:
+                    abs_rates = [abs(float(r["funding_rate"])) for r in rows[:n]]
+                except (TypeError, ValueError):
+                    abs_rates = None
+        if abs_rates is None:
+            log.warning("event_gate='funding_extreme': funding data unavailable, masking signals to False")
+            return [False] * n
+        import bisect as _bi
+        mask = [False] * n
+        win_len = 240
+        sorted_buf: List[float] = []
+        for i in range(n):
+            v = abs_rates[i]
+            _bi.insort(sorted_buf, v)
+            if i >= win_len:
+                old = abs_rates[i - win_len]
+                idx = _bi.bisect_left(sorted_buf, old)
+                if idx < len(sorted_buf) and sorted_buf[idx] == old:
+                    sorted_buf.pop(idx)
+            if len(sorted_buf) >= 20:
+                p85_idx = min(len(sorted_buf) - 1, int(0.85 * (len(sorted_buf) - 1)))
+                p85 = sorted_buf[p85_idx]
+                if p85 > 1e-12:
+                    mask[i] = v > p85
+                else:
+                    mask[i] = v >= 0.0005
+            else:
+                mask[i] = v >= 0.0005
+        return mask
+
+    if event_gate == "pair_divergence":
+        z_vals = pair_spread_zscore(closes, p, rows)
+        return [abs(float(z)) >= 1.5 for z in z_vals]
+
+    if event_gate == "vol_breakout":
+        h_seq = highs
+        l_seq = lows
+        if (h_seq is None or l_seq is None) and rows and len(rows) >= n:
+            try:
+                h_seq = [float(r["high"]) for r in rows[:n]]
+                l_seq = [float(r["low"]) for r in rows[:n]]
+            except (KeyError, TypeError, ValueError):
+                h_seq, l_seq = None, None
+        if h_seq is None or l_seq is None:
+            return [False] * n
+        mask = [False] * n
+        rngs = [0.0] * n
+        win_sum = 0.0
+        cnt = 0
+        for i in range(1, n):
+            c_prev = float(closes[i - 1])
+            rng_i = max(0.0, (float(h_seq[i]) - float(l_seq[i])) / c_prev) if c_prev > 0 else 0.0
+            rngs[i] = rng_i
+            if i >= 20 and cnt > 0:
+                mean_r = win_sum / cnt
+                if mean_r > 0.0 and rng_i > 1.5 * mean_r:
+                    mask[i] = True
+            win_sum += rng_i
+            cnt += 1
+            if cnt > 20:
+                win_sum -= rngs[i - 20]
+                cnt = 20
+        return mask
+
+    return [True] * n
 
 
 def _post_synthesis(
@@ -1532,8 +2030,9 @@ def _post_synthesis(
     lows: Optional[Sequence[float]] = None,
     volumes: Optional[Sequence[float]] = None,
     market_states: Optional[Sequence[Optional[str]]] = None,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[int]:
-    """D-026 持仓 → 方向模式 → 状态门 → 风控。**所有多因子假设族共用**（D-091）。
+    """D-026 持仓 → 方向模式 → 状态门 → 事件门 → 风控。**所有多因子假设族共用**（D-091）。
 
     抽成独立函数的理由（判据只能有一份实现）：族之间的差异只允许发生在
     「原始信号怎么算」这一步。这之后若每个族各写一份，就会出现 N 份
@@ -1551,6 +2050,7 @@ def _post_synthesis(
     """
     direction_mode = str(p.get("direction_mode") or "dual").lower()
     state_gate = p.get("state_gate")
+    event_gate = p.get("event_gate")
     risk_filters = p.get("risk_filters") or {}
 
     signal_mode = str(p.get("_signal_mode") or p.get("signal_mode") or "hold").strip().lower()
@@ -1567,6 +2067,11 @@ def _post_synthesis(
     if state_gate and state_gate not in ("all", "none", "None", ""):
         states = market_states if market_states is not None else classify_market_states(closes)
         raw_signals = apply_regime_gating(raw_signals, states, active_gate=state_gate)
+
+    # Apply opt-in causal event gating
+    if isinstance(event_gate, str) and event_gate in VALID_EVENT_GATES:
+        ev_mask = _compute_event_gate_mask(event_gate, closes, highs, lows, rows, p)
+        raw_signals = [s if ok else 0 for s, ok in zip(raw_signals, ev_mask)]
 
     # Apply risk filters
     if risk_filters:

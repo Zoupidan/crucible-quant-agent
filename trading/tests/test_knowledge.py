@@ -400,7 +400,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   `tests/test_families_axis.py`（20 项，含"三族可分辨"与"预算 3/3/2 守恒"）。
             # D-143（2026-11-26）：OPTIONAL_BOUNDS 新增 breakeven_r/ignore_signal_exit/max_hold_bars，
             #   BOUNDS+COMBO_COMPONENTS 接入 funding_momentum/session_open_drift/btc_lead_lag；原阈零改动。
-            "trading/agent/params.py": "e8568c14cda455e250b57dbdca0b5732",
+            # D-145（2026-11-26）：BOUNDS/COMBO_COMPONENTS 新增 pair_spread_zscore/oi_price_divergence/basis_mean_reversion，
+            #   _normalize_factor_combo 接入 opt-in event_gate；old e8568c14cda455e250b57dbdca0b5732。
+            "trading/agent/params.py": "cf3ed60c42010b54a604373b8b74cb71",
             # D-130d（2026-11-03）重登记：control 的 8 次串行 execute() 合并为一次批量
             #   （≤48 条），按 idx 切片回各候选。对照协议（±15% 扰动 / 6 邻点 / 0.5 判定 /
             #   CONTROL_FITNESS_FLOOR）**逐字未动**；只改"怎么跑"，不改"判什么"。
@@ -458,7 +460,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   铁律 17：改禁区文件必须同时确认 ① tag 回滚点（`d129-baseline`）
             #   ② 在 D-006 锚清单内 —— 两份清单（md5 侧 + git 侧）同一个提交落地。
             #   锚值 = 本次改动后的实测 md5（`py -3.11 -c "import hashlib;..."`）。
-            "trading/agent/nodes/evolve.py": "6fbb5e4e1aa95af0116fbc8b480f486b",
+            # D-145（2026-11-26）：P2/P3 接入 hypothesis_registry.sync_cycle + portfolio_engine.evaluate_validated_portfolio
+            #   及 needs_research_refresh 闭环路由，未改门槛/模板环；old 6fbb5e4e1aa95af0116fbc8b480f486b。
+            "trading/agent/nodes/evolve.py": "a6654c79d09159595cfb79a76b456536",
             # D-084 同批第三份：worker_pipeline.py 亦属禁区且本轮合法改过（铁律 17 要求
             #   「改禁区文件必须同时确认 ① tag 回滚点 ② 在 D-006 锚清单内」）。
             #   锚覆盖由 7 个文件扩到 9 个 —— 仍不覆盖全部 20 禁区文件（AGENTS.md §9 #18）。
@@ -470,7 +474,8 @@ class TestKnowledgeNode(unittest.TestCase):
             #   旧值 613d68addc31fc64e0e371f50929c82f。
             # D-143（2026-11-26）：AlphaMiner 温度 0.45+非OHLCV目录+worker_hypotheses 落盘，
             #   ComboArchitect 解锁 4h/factor_consensus/factor_rank 与现代波段出场键；old 19a8e37216aef9089f0dab53bfba45e5。
-            "trading/agent/worker_pipeline.py": "ef1d50110f661c91bb169f3452683c97",
+            # D-145（2026-11-26）：扩展 7 个非OHLCV 结构因子目录、opt-in event_gate 与已证伪方向避让；old ef1d50110f661c91bb169f3452683c97。
+            "trading/agent/worker_pipeline.py": "de39b5a04ab8ca3b1254b477515b8505",
             # D-135-RW（2026-11-13）：终审怀疑 #2 返工——_ATR_DEFAULTS 补 trail_atr=2.0、
             #   删除静态 trail_act 预填（严禁固定百分比短路撮合层动态 1R 缓冲），同批锚。
             # D-135-RW 二次（终审对抗 #3 高危旁路）：部分 ATR 键输入逐键补齐（全缺全注

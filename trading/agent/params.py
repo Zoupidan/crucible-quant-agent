@@ -15,6 +15,7 @@ import factor_combo
 # 全仓禁止再写第二份字面量（D-090：判据只能有一份实现）。
 # factor_combo 只依赖标准库，故此处顶层导入无循环依赖、无副作用。
 MULTIFACTOR_TEMPLATES = factor_combo.MULTIFACTOR_TEMPLATES
+VALID_EVENT_GATES = set(factor_combo.VALID_EVENT_GATES)
 
 # 各族 `score_threshold` 的上界（_normalize_factor_combo / neighborhood / mutate 共用）。
 # 依据不是口味，是**可达性**：阈值超出该族分数的取值范围 ⇒ 恒不触发 ⇒ 零信号 ⇒
@@ -64,6 +65,9 @@ BOUNDS = {
     "funding_momentum": [("fast_periods", 1, 6, True), ("slow_periods", 6, 30, True)],
     "session_open_drift": [("session_utc", 0, 23, True), ("window_hours", 1, 6, True), ("lookback", 3, 24, True)],
     "btc_lead_lag": [("lookback", 2, 24, True), ("lag_bars", 1, 6, True)],
+    "pair_spread_zscore": [("lookback", 12, 96, True)],
+    "oi_price_divergence": [("lookback", 4, 48, True)],
+    "basis_mean_reversion": [("lookback", 6, 48, True)],
     "combo": [],
     # factor_combo（多因子组合中台）：嵌套因子列表 + 权重 + 门禁 + 阈值
     "factor_combo": [],
@@ -73,9 +77,10 @@ BOUNDS = {
 COMBO_COMPONENTS = ["sma_cross", "ema_cross", "rsi_reversion",
                     "bollinger_breakout", "momentum",
                     "liquidity_grab", "orderflow_imbalance", "iceberg_detection",
-                    # D-083 / D-143：非 OHLCV 结构因子（资金费率拥挤度/动量、开盘时段漂移、BTC 领先滞后）
+                    # D-083 / D-143 / D-145：非 OHLCV 与高阶结构因子
                     "funding_crowding", "funding_momentum",
-                    "session_open_drift", "btc_lead_lag"]
+                    "session_open_drift", "btc_lead_lag",
+                    "pair_spread_zscore", "oi_price_divergence", "basis_mean_reversion"]
 
 # v5.0 §2.2.2（D-135，陷阱#2）：可选出场键白名单扩容——ATR 自适应出场 +
 # 追踪激活缓冲 + 入场确认。旧表仅 tp/sl/trail 三键 ⇒ challenge/optimize 生成的
@@ -229,6 +234,11 @@ def _normalize_factor_combo(p, family="factor_combo"):
         out["state_gate"] = state_gate
     else:
         out["state_gate"] = None
+
+    # event_gate (opt-in: omit key completely when absent or None/invalid so legacy hashes stay unchanged)
+    event_gate = p.get("event_gate")
+    if isinstance(event_gate, str) and event_gate in VALID_EVENT_GATES:
+        out["event_gate"] = event_gate
 
     # risk_filters
     if isinstance(p.get("risk_filters"), dict):
@@ -405,6 +415,8 @@ def mutate(template, base, rng=None, n=1):
             }
             if template == "factor_consensus":
                 c["consensus_q"] = base.get("consensus_q", 0.5)
+            if "event_gate" in base:
+                c["event_gate"] = base["event_gate"]
             for opt_name, _, _, _ in _OPTIONAL_ITEMS:
                 if opt_name in base:
                     c[opt_name] = base[opt_name]
@@ -695,6 +707,10 @@ def blx_alpha_crossover(template, p1, p2, alpha=0.5, rng=None):
             d = c_max - c_min
             child["consensus_q"] = rng.uniform(max(0.05, c_min - alpha * d),
                                               min(1.0, c_max + alpha * d))
+        if "event_gate" in p1_n or "event_gate" in p2_n:
+            eg_pick = p1_n.get("event_gate") if rng.random() < 0.5 else p2_n.get("event_gate")
+            if eg_pick in VALID_EVENT_GATES:
+                child["event_gate"] = eg_pick
 
         # 出场参数交叉
         for opt_name, lo, hi, is_int in _OPTIONAL_ITEMS:

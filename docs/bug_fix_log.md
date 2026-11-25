@@ -7159,3 +7159,15 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
   2. **预检透传与真 arXiv 文献**：[`strategy.py`](../trading/agent/nodes/strategy.py) `_filter_structurally_degenerate` 按 `(symbol, tf)` 缓存并注入 `params={"_symbol": sym, "_tf": tf}`（`btc_lead_lag` 对非 BTC 候选按真实 `spec["symbol"]` 评估）；[`learn.py`](../trading/agent/nodes/learn.py) 新增 `fetch_arxiv_quant_papers()`（Atom XML 解析 `q-fin.TR/PM/ST`）与 `_fetch_live_market_snapshot()` 注入 `llm.chat_search()` 并记录 `paper_refs`。
   3. **6h 原生流定时采集与 CEO 简报感知**：新增 [`trading/scripts/collect_alt_data.py`](../trading/scripts/collect_alt_data.py) 与 [`trading-alt-data.service`](../trading/deploy/trading-alt-data.service)/[`.timer`](../trading/deploy/trading-alt-data.timer) 持续积累 `funding`/`oi`/`taker_ls`/`top_pos_ls`/`top_acct_ls`/`basis` 并落盘 `data/alt_data_status.json`；[`ceo_review.py`](../trading/agent/ceo_review.py) 与 [`tg_ceo_bridge.py`](../trading/agent/tg_ceo_bridge.py) 接入 `evolution/engineering_briefs.json`。
 - **回滚点**：非禁区增量改动，可直接 `git revert <commit>` 并 `systemctl disable --now trading-alt-data.timer`。
+---
+
+## [2026-11-26] D-145 P1–P3 终态自主研究闭环全量落地（多因子交付 / 高阶特征与事件门 / 假设注册闭环 / 组合合成）
+
+- **现象**：P0（D-144）落地后，终态闭环仍缺 4 块核心能力：① `deliver.py` 不支持多因子族打包（构造性交付死锁）；② 缺少跨资产配对价差 / OI 价格背离 / 跨所基差与事件门控结构；③ `learn`/`worker_hypotheses` 与 `self_improve` 缺乏统一假设台账，且 `implement_queue.json` 积压 40 张陈旧 OHLCV 卡；④ 缺少已证伪方向避让预算与多策略去相关组合合成。
+- **修法（纯标准库、严格 LF、绝不放松任何终审底线与锁定集隔离）**：
+  1. **P1（[`deliver.py`](../trading/agent/deliver.py) 禁区, [`factor_combo.py`](../trading/agent/factor_combo.py), [`params.py`](../trading/agent/params.py) D-006）**：保留 `_SIG_SOURCES` 8 键兼容旧锁，新增 `_MULTIFACTOR_DELIVERY_TEMPLATES` 独立同构打包（输出 `manifest.json`、`entry.py`、`factors_snapshot.json`，完整保留 `_dead_family_reason` + `_gate_stamp_reason` 出口硬门）；新增严格因果内置因子 `pair_spread_zscore`、`oi_price_divergence`、`basis_mean_reversion` 及 opt-in `event_gate`（`funding_extreme` / `session_open` / `pair_divergence` / `vol_breakout`）。
+  2. **P2（[`hypothesis_registry.py`](../trading/agent/hypothesis_registry.py), [`self_improve.py`](../trading/agent/nodes/self_improve.py), [`learn.py`](../trading/agent/nodes/learn.py)）**：新增假设台账实现 `arXiv`/`worker_hypotheses`/`audit` 自动立项 → `self_improve`（8 参 `aux` 签名）消费 → `testing` → `validated` 或 3 败 `falsified`；新增 `prune_stale_implement_queue` 清理 `>500` 轮陈旧积压卡片。
+  3. **P3（[`portfolio_engine.py`](../trading/agent/portfolio_engine.py), [`strategy.py`](../trading/agent/nodes/strategy.py), [`worker_pipeline.py`](../trading/agent/worker_pipeline.py) 禁区+D-006, [`evolve.py`](../trading/agent/nodes/evolve.py) 禁区+D-006, [`tg_ceo_bridge.py`](../trading/agent/tg_ceo_bridge.py), [`ceo_review.py`](../trading/agent/ceo_review.py)）**：新增正交去相关（`|rho| < 0.50`）与逆波动率权重组合合成引擎（`<2` 条诚实报 `insufficient_validated`）；`strategy`/`AlphaMiner` 接入 7 个结构因子、`event_gate` 与已证伪方向避让预算；`evolve` 接入 `sync_cycle`、`evaluate_validated_portfolio` 与研究陈旧路由；CEO 双通道实时接入假设与组合摘要。
+- **回滚点**：
+  - 本地 Git 标签：`pre-d145-p1p2p3-20261126`
+  - VPS 备份目录：`/home/ubuntu/backup_d145_20261126/`（含全部 10 个 `.py` 与原 `implement_queue.json`）
