@@ -789,18 +789,38 @@ def _load_flow_series(symbol: str, kind: str = "oi", tf: str = "1h") -> List[Tup
     return out
 
 
+_FLOW_DEGRADED_WARNED: set = set()
+
+
+def _warn_flow_degraded(name: str, sym: str, tf: str, out, n: int, covered: int) -> None:
+    """D-146：外部数据缺失/覆盖不足时可见降级；按 (因子, symbol, tf) 去重只告警一次。"""
+    key = (name, sym, tf)
+    if key in _FLOW_DEGRADED_WARNED:
+        return
+    _FLOW_DEGRADED_WARNED.add(key)
+    nz = sum(1 for v in out if v != 0.0)
+    log.warning("[FACTOR-DEGRADED] %s symbol=%s tf=%s 数据覆盖 %d/%d bar，非零覆盖率 %.2f%%"
+                "（覆盖段外输出 0）", name, sym or "<injected>", tf, covered, n,
+                100.0 * nz / max(1, n))
+
+
 def oi_price_divergence(closes, params=None, rows=None):
     """Strictly causal price-return minus OI-return divergence: price_ret - oi_ret.
 
-    Gracefully returns [0.0] * n if OI series is missing or coverage < 50%.
+    缺 _symbol 且无 _oi_rows ⇒ raise ValueError（D-015/D-146 fail-closed）。
+    有 symbol 但数据缺失/覆盖不足 ⇒ 覆盖段外输出 0，并 [FACTOR-DEGRADED] 告警一次。
     """
     n = len(closes or [])
     if not n:
         return []
     p = dict(params or {})
-    if not rows:
-        return [0.0] * n
     sym = str(p.get("_symbol") or "").strip().upper()
+    if not sym and p.get("_oi_rows") is None:
+        raise ValueError(
+            "oi_price_divergence 拿不到标的：params._symbol 为空且无 _oi_rows 注入——"
+            "缺失即诚实失败，不猜标的（D-015/D-146）")
+    if not rows:
+        raise ValueError("oi_price_divergence 需要 rows 取 bar 时间轴")
     try:
         lookback = max(2, min(120, int(p.get("lookback", 12))))
     except (TypeError, ValueError):
@@ -817,6 +837,7 @@ def oi_price_divergence(closes, params=None, rows=None):
     else:
         oi_series = []
     if not oi_series:
+        _warn_flow_degraded("oi_price_divergence", sym, tf, [], n, 0)
         return [0.0] * n
 
     import bisect as _bi
@@ -851,8 +872,11 @@ def oi_price_divergence(closes, params=None, rows=None):
                 if math.isfinite(diff):
                     out[i] = max(-10.0, min(10.0, diff))
 
-    if covered < 0.5 * n:
-        return [0.0] * n
+    # D-146：旧实现 `covered < 0.5*n ⇒ 全 0` 是根因——OI 只有 ~30 天、回测窗口数年，
+    # 覆盖率永远 <50% ⇒ 覆盖段内的真实信号也被整体抹零（VPS 实测非零率 0.0%）。
+    # 现改为：覆盖段输出真实值，覆盖段外为 0，并可见告警（AGENTS.md「降级必须可见」）。
+    if covered < n:
+        _warn_flow_degraded("oi_price_divergence", sym, tf, out, n, covered)
     return out
 
 
@@ -899,15 +923,20 @@ def _load_basis_series(symbol: str) -> List[Tuple[int, float]]:
 def basis_mean_reversion(closes, params=None, rows=None):
     """Strictly causal rolling z-score of `basis_pct` over `lookback` causal observations.
 
-    Gracefully returns [0.0] * n if basis series is missing or coverage < 50%.
+    缺 _symbol 且无 _basis_rows ⇒ raise ValueError（D-015/D-146 fail-closed）。
+    有 symbol 但数据缺失/覆盖不足 ⇒ 覆盖段外输出 0，并 [FACTOR-DEGRADED] 告警一次。
     """
     n = len(closes or [])
     if not n:
         return []
     p = dict(params or {})
-    if not rows:
-        return [0.0] * n
     sym = str(p.get("_symbol") or "").strip().upper()
+    if not sym and p.get("_basis_rows") is None:
+        raise ValueError(
+            "basis_mean_reversion 拿不到标的：params._symbol 为空且无 _basis_rows 注入——"
+            "缺失即诚实失败，不猜标的（D-015/D-146）")
+    if not rows:
+        raise ValueError("basis_mean_reversion 需要 rows 取 bar 时间轴")
     try:
         lookback = max(3, min(120, int(p.get("lookback", 12))))
     except (TypeError, ValueError):
@@ -924,6 +953,7 @@ def basis_mean_reversion(closes, params=None, rows=None):
     else:
         basis_series = []
     if not basis_series:
+        _warn_flow_degraded("basis_mean_reversion", sym, tf, [], n, 0)
         return [0.0] * n
 
     import bisect as _bi
@@ -963,9 +993,23 @@ def basis_mean_reversion(closes, params=None, rows=None):
                 z = (basis_vals[k] - m) / std
                 out[i] = max(-10.0, min(10.0, z))
 
-    if covered < 0.5 * n:
-        return [0.0] * n
+    if covered < n:
+        _warn_flow_degraded("basis_mean_reversion", sym, tf, out, n, covered)
     return out
+
+
+def flow_factor_coverage(name: str, rows, params=None) -> float:
+    """诊断用（D-146）：返回 oi_price_divergence / basis_mean_reversion 非零输出 bar 占比。"""
+    fn = {"oi_price_divergence": oi_price_divergence,
+          "basis_mean_reversion": basis_mean_reversion}.get(name)
+    if fn is None:
+        raise ValueError("flow_factor_coverage: 不支持的因子 %r" % (name,))
+    rows = list(rows or [])
+    if not rows:
+        return 0.0
+    closes = [r.get("close") if isinstance(r, dict) else None for r in rows]
+    out = fn(closes, params, rows=rows)
+    return sum(1 for v in out if v != 0.0) / float(len(out)) if out else 0.0
 
 
 _BUILTIN_FACTORS: Dict[str, Callable[..., Any]] = {
