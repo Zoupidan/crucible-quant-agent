@@ -2418,3 +2418,52 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：trading/agent/nodes/strategy.py:209#955f4465，trading/agent/factor_combo.py:1028#55a371cd，agent/nodes/strategy.py:2363#fb871958，agent/nodes/strategy.py:1518#0f10abec，agent/nodes/strategy.py:1554#a07bc228，agent/nodes/strategy.py:1555#bd1ec500，agent/nodes/strategy.py:1635#1ee0bea1，agent/nodes/strategy.py:1804#9dd4a27a，agent/nodes/strategy.py:1879#898d28ba，agent/nodes/strategy.py:3046#074b53e2，agent/nodes/learn.py:1043#e8e9a2b6，agent/nodes/learn.py:1300#127b0e70，agent/factor_combo.py:1575#6270aba8，agent/nodes/strategy.py:1280#9e3a6f25，agent/nodes/strategy.py:1295#82203c93，agent/nodes/strategy.py:1294#a3aa77f2，trading/agent/nodes/strategy.py:613#f558fde3，agent/params.py:61#9d1ff7a1，agent/nodes/strategy.py:55#2f71b7fd，agent/nodes/strategy.py:1529#aa2dc6a6，trading/tests/test_knowledge.py:496#19d1e323，trading/agent/nodes/strategy.py:25#52dbf78b，agent/nodes/learn.py:994#13fdf82a，trading/agent/factor_combo.py:1101#94de4f97
 - **链**：658f6ae70bed
+
+---
+
+### C-2026-11-26-03
+- **结论**：D-119 重锚：27 个旧条目（C-2026-09-27-14、C-2026-09-29-25、C-2026-09-29-26、C-2026-09-29-27、C-2026-09-30-06、C-2026-09-30-07、C-2026-09-30-11、C-2026-09-30-13、C-2026-09-30-16、C-2026-09-30-17、C-2026-09-30-26、C-2026-09-30-27、C-2026-09-30-44、C-2026-10-01-37、C-2026-10-01-45、C-2026-10-01-50、C-2026-10-01-51、C-2026-10-01-52、C-2026-10-01-55、C-2026-10-06-57、C-2026-10-17-58、C-2026-10-17-59、C-2026-10-17-63、C-2026-10-17-64、C-2026-10-17-66、C-2026-11-03-06、C-2026-11-03-07）的证据锚点因 D-143~D-149 改码发生纯位移，逐条在当前源码中找到**同一行内容**（指纹逐字一致）的新行号，结论所指代码未被改动，故原结论仍成立；旧条目一字未改，本条登记 35 个新现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（新锚点由 `check_claims.verified_anchor_map` 消费，配对规则未改）；② 普查——已过（全表扫描全部漂移引用，逐条定位，无遗漏）；③ 数据有效性——已过（每个新行号当场复算 sha1(line.strip())[:8] 命中原指纹）；④ 测试即规格——已过（链值用 `check_claims.chain_of` 计算，核查器复跑验证）。
+- **证据**：运行 `scripts/check_claims.py` 列出漂移项后，对每个原指纹在目标文件全文搜索同指纹行，35 个唯一现址全部命中；未命中项见 C-2026-11-26-04。
+- **反证搜索**：若某现址的同指纹行是另一处语义不同的同文代码（如重复出现的行，`cd38530e`/`22572e19` 各有 2 处命中，取首处），则该条重锚定性不成立；再次改码导致位移时按同规格追加下一版。
+- **状态**：生效中
+- **锚点**：agent/nodes/analyze.py:650#03d20730，trading/scripts/build_universe_schedule.py:198#76ee702f，trading/agent/factor_combo.py:1072#55a371cd，trading/agent/nodes/evolve_gate.py:1074#2650d218，agent/notify.py:1658#70a3eb78，agent/nodes/strategy.py:3128#074b53e2，agent/stats.py:822#ec2e05c5，agent/stats.py:933#570b0c2d，agent/stats.py:969#278e8430，agent/daily_report.py:145#65547304，agent/daily_report.py:347#dd33004a，agent/stats.py:701#bc72ab6b，agent/factor_combo.py:1619#6270aba8，agent/nodes/evolve_gate.py:1074#2650d218，agent/nodes/evolve_gate.py:1080#cc1c5b29，agent/backtest_lib.py:2348#cd38530e，agent/stats.py:870#2a3b5a17，trading/agent/nodes/evolve.py:538#cfe1df6b，agent/backtest_lib.py:2331#22572e19，trading/tests/test_knowledge.py:497#19d1e323，trading/agent/stats.py:772#49eebb69，trading/agent/daily_report.py:158#0df12283，trading/agent/daily_report.py:210#8ffc0c4c，trading/agent/daily_report.py:350#9273d624，trading/agent/stats.py:1396#bc44cce5，trading/scripts/build_universe_schedule.py:261#cdf4f35a，agent/backtest_lib.py:2869#df987227，agent/stats.py:758#90233234，agent/main.py:58#1b35c2bc，agent/main.py:59#654d1d41，agent/ceo_review.py:500#85f1a4ec，agent/ceo_review.py:504#6e047b71，agent/nodes/self_improve.py:1190#12bd9142，trading/agent/nodes/evolve_gate.py:998#4a595704，trading/agent/factor_combo.py:1145#94de4f97
+- **链**：b7aea61fd4bf
+
+---
+
+### C-2026-11-26-04
+- **结论**：撤回/失效：C-2026-10-17-58 证据链末端锚点 `agent/daily_report.py:167#dab5f329`（日报 payload 落盘行）**已不存在**——全文无同指纹行，该行已被 D-124 起的改码改写为 `json.dumps({**payload, **_d124_payload(stats_data)}, …)`（现位于 `agent/daily_report.py:170`）。原条目以该行内容为证据的部分**失效**，不再引用；payload 是否仍携带 ⑨⑩栏须另行取证，本条不断言。
+- **类型**：事实
+- **四关**：① 消费方——已过（仅本台账引用该锚点）；② 普查——已过（全文件逐行复算指纹，零命中）；③ 数据有效性——已过（现行代码当场读取）；④ 测试即规格——已过（判据为 `check_claims.line_fp`）。
+- **证据**：对 `agent/daily_report.py` 全部行复算 sha1(strip)[:8]，`dab5f329` 命中 0 处；现行 payload 行见 `agent/daily_report.py:170`。
+- **反证搜索**：若在其他文件找到逐字相同的原行（payload 只是迁移），则应改为重锚而非撤回；已在原文件全文核查，未查其他文件。
+- **状态**：生效中
+- **锚点**：agent/daily_report.py:170#33fe57ae
+- **链**：dbe39ce12015
+
+---
+
+### C-2026-11-26-05
+- **结论**：按 D-150 撤回机制，正式撤回 C-2026-10-17-58 的失效锚点 `agent/daily_report.py:167#dab5f329`（原行已被改写、全文零命中，失效原因见 C-2026-11-26-04），新锚点指向现行 payload 行。
+- **类型**：事实
+- **四关**：① 消费方——已过（撤回由 `check_claims.retraction_map` 消费）；② 普查——已过（全表仅此 1 处无着落漂移）；③ 数据有效性——已过（新锚点当场复算成立）；④ 测试即规格——已过（`scripts/_negtest_retraction.py` 覆盖生效与伪造两类）。
+- **证据**：C-2026-11-26-04 的全文指纹普查（`dab5f329` 命中 0 处）；新锚点见下。
+- **反证搜索**：若原行内容在其他文件逐字出现（仅迁移），应改为重锚而非撤回。
+- **状态**：生效中
+- **锚点**：agent/daily_report.py:170#33fe57ae
+- **撤回**：C-2026-10-17-58 agent/daily_report.py:167#dab5f329 ⇒ agent/daily_report.py:170#33fe57ae
+- **链**：11f5e4ad9610
+
+---
+
+### C-2026-11-26-06
+- **结论**：D-150 在 `scripts/check_claims.py` 插入撤回机制（`retraction_map`）使 C-2026-09-30-25、C-2026-10-01-53 的核查器自身锚点发生纯位移；同一行内容逐字仍在，原结论成立，按 D-119 登记现址，旧条目一字未改。
+- **类型**：事实
+- **四关**：① 消费方——已过（`verified_anchor_map` 消费）；② 普查——已过（全表复扫，仅此 2 个唯一位移锚点）；③ 数据有效性——已过（新行号当场复算指纹命中）；④ 测试即规格——已过（链值由 `check_claims.chain_of` 计算，核查器复跑）。
+- **证据**：对原指纹在 `scripts/check_claims.py` 全文搜索同指纹行，全部命中，现址见锚点。
+- **反证搜索**：若某现址同指纹行是另一处语义不同的代码，则重锚不成立；再改核查器时按同规格追加。
+- **状态**：生效中
+- **锚点**：scripts/check_claims.py:258#39642cf2，scripts/check_claims.py:326#abbfc863
+- **链**：25a77f02b18b

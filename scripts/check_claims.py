@@ -167,6 +167,54 @@ def verified_anchor_map(entries):
     return out
 
 
+RETRACT_FIELD = "撤回"
+RETRACT_RE = re.compile(
+    r"(C-\d{4}-\d{2}-\d{2}-\d+)\s+([A-Za-z_][\w/]*\.py):(\d+)#([0-9a-f]{8})"
+    r"\s*(?:⇒|=>|->|→)\s*([A-Za-z_][\w/]*\.py):(\d+)#([0-9a-f]{8})")
+
+
+def _entry_complete(block):
+    """撤回条目自身字段完整（与主循环同一套必填项，不放松）。"""
+    counter = _field(block, COUNTER_FIELD).strip()
+    gates = _field_full(block, "四关")
+    return bool(_field(block, "结论")) and bool(_field(block, "状态")) \
+        and _field(block, "类型").strip("* ") in TYPES \
+        and counter and counter not in ("无", "-", "—", "TBD", "待补", "（空）", "无反证") \
+        and all(g in gates for g in GATES)
+
+
+def retraction_map(entries):
+    """D-150：显式撤回机制 ⇒ {(旧cid, realpath, 旧line, 旧fp): (撤回cid, 新锚点)}。
+
+    生效条件（**全部**满足，任一不满足 ⇒ 撤回无效，旧锚点照旧计违规）：
+      ① 撤回条目有「撤回」字段，逐字写 `C-旧ID 旧path:旧line#旧fp ⇒ 新path:新line#新fp`；
+      ② 撤回条目**在哈希链内**：其记录的链值 == 按全表顺序当场复算的链值；
+      ③ 撤回条目字段完整（结论/类型/状态/反证搜索/四关）；
+      ④ 被撤回的旧条目**排在撤回条目之前**，且旧条目锚点字段确实登记了该旧锚点；
+      ⑤ 新锚点**当场复算指纹成立**。
+    ⚠️ 只把旧锚点从违规降为**逐条点名的警告**，不让它消失。
+    """
+    out, prev, seen = {}, GENESIS, {}
+    for cid, block in entries:
+        got = chain_of(prev, entry_body(block))
+        mc = CHAIN_RE.search(block)
+        in_chain = bool(mc) and mc.group(1) == got
+        prev = got
+        raw = _field_full(block, RETRACT_FIELD)
+        if raw and in_chain and _entry_complete(block):
+            for (ocid, orel, oln, ofp, nrel, nln, nfp) in RETRACT_RE.findall(raw):
+                old = seen.get(ocid)
+                if old is None or ("%s:%s#%s" % (orel, oln, ofp)) not in _field(old, "锚点"):
+                    continue
+                op, np_ = resolve(orel), resolve(nrel)
+                if op is None or np_ is None or line_fp(np_, int(nln)) != nfp:
+                    continue
+                out[(ocid, os.path.realpath(op), oln, ofp)] = (
+                    cid, "%s:%s#%s" % (nrel, nln, nfp))
+        seen[cid] = block
+    return out
+
+
 def main(strict=False):
     if not os.path.exists(LEDGER):
         print("找不到审计轨迹: %s" % LEDGER)
@@ -174,6 +222,7 @@ def main(strict=False):
     text = io.open(LEDGER, encoding="utf-8").read()
     entries = parse_ledger(text)
     relocated = verified_anchor_map(entries)
+    retracted = retraction_map(entries)
     problems, archive = [], []
     stale, no_anchor, unresolvable = [], [], 0
     migrated = []
@@ -279,6 +328,12 @@ def main(strict=False):
                     migrated.append(
                         "%s 锚点漂移·已取证: %s:%s（记录 %s）→ 同一行内容现登记于 %s:%s（%s）"
                         % (cid, rel, ln, m2.group(1), where[2], where[0], where[1]))
+                    continue
+                rt = retracted.get((cid, os.path.realpath(p), ln, m2.group(1)))
+                if rt:
+                    migrated.append(
+                        "%s 锚点已撤回: %s:%s（记录 %s）—— 由 %s 显式撤回，新锚点 %s 当场复算成立"
+                        % (cid, rel, ln, m2.group(1), rt[0], rt[1]))
                     continue
                 # 漂移 = **已记录的证据现在指错了地方** ⇒ 属违规（进 problems，影响退出码）。
                 stale.append("%s 锚点已漂移: %s:%s 记录=%s 实际=%s"
