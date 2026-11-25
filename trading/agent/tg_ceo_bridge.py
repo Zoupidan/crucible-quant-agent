@@ -1152,8 +1152,96 @@ def _build_ceo_prompt(
         + (f"【老板回复的原消息】\n{reply_ctx}\n\n" if reply_ctx else "")
         + f"【近期对话（最多4轮）】\n{turns_json}\n\n"
         f"【老板当前消息】\n{user_text}\n\n"
-        '严格只输出 JSON：{"reply": "像真人聊天一样自然分段的回复", "actions": []}'
+        '严格只输出 JSON：{"reply": "像真人聊天一样自然分段的回复", "actions": []}（字符串内换行请转义为 \\n，勿直接输出未转义控制字符）。'
     )
+
+
+def _extract_balanced_object(text: str) -> Optional[str]:
+    """提取文本中首个括号平衡的 `{...}` 对象片段（支持跨行字符串与转义）。"""
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
+
+
+def _parse_ceo_json(raw: Any) -> Dict[str, Any]:
+    """健壮解析 CEO 模型回复：兼容字符串内裸换行/控制符及纯自然语言兜底。"""
+    if isinstance(raw, dict):
+        return raw
+
+    raw_str = re.sub(r"```(?:json)?", " ", str(raw or ""), flags=re.IGNORECASE).strip()
+    if not raw_str:
+        raise ValueError("CEO 返回空响应")
+
+    extracted_non_dict = False
+    try:
+        parsed = llm.extract_json(raw_str)
+        if isinstance(parsed, dict):
+            return parsed
+        extracted_non_dict = True
+    except Exception:  # noqa: BLE001
+        pass
+
+    pos = 0
+    while True:
+        idx = raw_str.find("{", pos)
+        if idx < 0:
+            break
+        frag = _extract_balanced_object(raw_str[idx:])
+        if frag is None:
+            break
+        try:
+            parsed = json.loads(frag, strict=False)
+            if isinstance(parsed, dict) and ("reply" in parsed or "actions" in parsed):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        pos = idx + len(frag)
+
+    stripped = raw_str.lstrip()
+    has_nonempty_actions = bool(re.search(r'"actions"\s*:\s*\[\s*\{', raw_str))
+
+    if stripped.startswith("{"):
+        if not has_nonempty_actions:
+            m = re.search(
+                r'"reply"\s*:\s*"((?:\\.|[^"\\])*)"\s*(?:,\s*"actions"\s*:\s*\[\s*\]\s*\}?|\}\s*$)',
+                raw_str,
+                flags=re.DOTALL,
+            )
+            if m:
+                try:
+                    reply_val = json.loads(f'"{m.group(1)}"', strict=False)
+                except json.JSONDecodeError:
+                    reply_val = m.group(1)
+                if isinstance(reply_val, str) and reply_val.strip():
+                    return {"reply": reply_val, "actions": []}
+        raise ValueError(f"CEO 返回损坏的 JSON 对象: {raw_str[:120]}")
+
+    if (stripped.startswith("[") and extracted_non_dict) or (
+        '"actions"' in raw_str and "{" in raw_str
+    ):
+        raise ValueError(f"CEO 返回非预期的 JSON 结构: {raw_str[:120]}")
+
+    return {"reply": raw_str, "actions": []}
 
 
 def _fallback_reply(ctx: Dict[str, Any], err: Exception) -> str:
@@ -1196,14 +1284,13 @@ def handle_message(
     audits: List[Dict[str, Any]] = []
 
     try:
-        res = llm.chat_json(
+        raw_resp = llm.chat(
             [{"role": "user", "content": prompt}],
             max_tokens=1400,
             temperature=0.6,
             tier="worker",
         )
-        if not isinstance(res, dict):
-            raise ValueError(f"CEO 返回非 dict: {type(res).__name__}")
+        res = _parse_ceo_json(raw_resp)
         reply = str(res.get("reply") or "").strip()
         raw_actions = res.get("actions")
         if isinstance(raw_actions, list):

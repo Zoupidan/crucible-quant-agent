@@ -480,7 +480,7 @@ class TestPollOnceAndResilience(_BaseTempEnv):
 
         with mock.patch.object(bridge, "_tg_api", side_effect=fake_tg_api), \
              mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
-             mock.patch.object(llm, "chat_json", return_value={"reply": long_reply, "actions": []}):
+             mock.patch.object(llm, "chat", return_value=json.dumps({"reply": long_reply, "actions": []}, ensure_ascii=False)):
             count = bridge.poll_once(
                 bstate,
                 bot_id=777001,
@@ -535,7 +535,7 @@ class TestPollOnceAndResilience(_BaseTempEnv):
 
         with mock.patch.object(bridge, "_tg_api", side_effect=fake_tg_api), \
              mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
-             mock.patch.object(llm, "chat_json", side_effect=RuntimeError("upstream 503")):
+             mock.patch.object(llm, "chat", side_effect=RuntimeError("upstream 503")):
             count = bridge.poll_once(
                 bstate,
                 bot_id=777001,
@@ -657,13 +657,62 @@ class TestPollOnceAndResilience(_BaseTempEnv):
 
         # 验证 handle_message 走 worker 档 + temperature=0.6（避免 supervisor 审计腔后缀与高延迟）
         with mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
-             mock.patch.object(llm, "chat_json", return_value={"reply": "这6小时跑了两轮，还在磨。", "actions": []}) as m_chat:
+             mock.patch.object(llm, "chat", return_value='{"reply": "这6小时跑了两轮，还在磨。", "actions": []}') as m_chat:
             res = bridge.handle_message("最近的情况如何，6小时的")
         self.assertEqual(res["reply"], "这6小时跑了两轮，还在磨。")
         _, kwargs = m_chat.call_args
         self.assertEqual(kwargs.get("tier"), "worker")
         self.assertAlmostEqual(float(kwargs.get("temperature")), 0.6, places=3)
         self.assertEqual(kwargs.get("max_tokens"), 1400)
+
+    def test_parse_ceo_json_literal_newlines_prose_and_fallback(self):
+        # 1) 字符串内含未转义真实换行符与制表符（复现生产 14:40:37 Invalid control character 故障）
+        raw_ctrl = (
+            '```json\n'
+            '{"reply": "第一段：初筛过了一半多。\n\n第二段：\t指标还在磨。", '
+            '"actions": [{"type": "dispatch_user_task", "task": "重点测试 15m 动量突破", "directive": ""}]}\n'
+            '```'
+        )
+        # 确认 llm.extract_json 确实会因控制字符拒绝该文本
+        with self.assertRaises(ValueError):
+            llm.extract_json(raw_ctrl)
+
+        parsed_ctrl = bridge._parse_ceo_json(raw_ctrl)
+        self.assertEqual(parsed_ctrl["reply"], "第一段：初筛过了一半多。\n\n第二段：\t指标还在磨。")
+        self.assertEqual(len(parsed_ctrl["actions"]), 1)
+
+        with mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
+             mock.patch.object(llm, "chat", return_value=raw_ctrl):
+            out_ctrl = bridge.handle_message("情况如何，顺便测试15m动量突破")
+        self.assertFalse(out_ctrl["fallback"])
+        self.assertIn("第一段：初筛过了一半多。\n\n第二段：\t指标还在磨。", out_ctrl["reply"])
+        self.assertEqual(len(out_ctrl["actions"]), 1)
+        tasks = json.loads((self.d_strat / "user_tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual(tasks[0]["task"], "重点测试 15m 动量突破")
+
+        # 2) 模型跳过 JSON 包装直接输出自然口语文本 -> 无降级正常返回且 actions=[]
+        plain_prose = "这6小时跑了两轮，初筛过了一半多，但终审一个没过。\n\n还在磨，暂不用动参数。"
+        parsed_prose = bridge._parse_ceo_json(plain_prose)
+        self.assertEqual(parsed_prose, {"reply": plain_prose, "actions": []})
+
+        with mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
+             mock.patch.object(llm, "chat", return_value=plain_prose):
+            out_prose = bridge.handle_message("现在怎么样")
+        self.assertFalse(out_prose["fallback"])
+        self.assertEqual(out_prose["reply"], plain_prose)
+        self.assertEqual(out_prose["actions"], [])
+
+        # 3) 损坏的 JSON 对象（非自然文本）仍应抛错并触发 handle_message 降级兜底
+        with self.assertRaises(ValueError):
+            bridge._parse_ceo_json('{"reply": "未闭合且含未完成动作", "actions": [{"type": "board_approve"')
+
+        # 4) llm.chat 真实异常（如 upstream 503）仍触发 _fallback_reply 且 fallback=True
+        with mock.patch.object(stats, "collect", return_value={"window_24h": {}, "final_gate": {}, "cost_period": {}}), \
+             mock.patch.object(llm, "chat", side_effect=RuntimeError("upstream 503")):
+            out_err = bridge.handle_message("汇报状态")
+        self.assertTrue(out_err["fallback"])
+        self.assertIn("cycle=15200", out_err["reply"])
+        self.assertIn("upstream 503", out_err["reply"])
 
 
 if __name__ == "__main__":

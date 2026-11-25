@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import random
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 log = logging.getLogger("strategy")
 
@@ -55,6 +55,15 @@ MULTIFACTOR_TEMPLATES = factor_combo.MULTIFACTOR_TEMPLATES
 #    本轮是等预算**替换**实验：总结构数不变，只换每族拿到的份额。
 # 机械锁：tests/test_families_axis.py::test_family_budget_split_is_constant_total
 FAMILY_CYCLE = ("factor_consensus", "factor_combo", "factor_rank")
+
+# D-142 多周期 × 多模板定向增发排程（实测 15m 占 90.4% 算力而 1h/4h 仅 6.0%/1.1% 但胜率/beat_bh 显著更优）：
+# 50% 1h / 30% 4h / 20% 15m；模板按 50% factor_consensus / 25% factor_rank / 25% factor_combo 轮转。
+_STEER_MULTITF_SCHEDULE: Tuple[str, ...] = (
+    "1h", "4h", "1h", "15m", "1h", "4h", "1h", "15m", "1h", "4h",
+)
+_STEER_TEMPLATE_SCHEDULE: Tuple[str, ...] = (
+    "factor_consensus", "factor_rank", "factor_consensus", "factor_combo",
+)
 
 
 def _top_level_spans(text: str) -> List[Tuple[str, int, int]]:
@@ -783,7 +792,50 @@ def _apply_spec_cap(specs: List[Dict[str, Any]], cycle: int,
     base = int(getattr(config, "UNIVERSE_STRUCT_CAP", 20))
     cap = base * max(1, n_syms)
     total = len(specs)
-    kept = specs[:cap]
+    if total <= cap:
+        kept = list(specs)
+    else:
+        # D-142: 多周期共存且触发截断时按 (tf, 结构批) 轮转取样，防止头部 15m 提案挤死 1h/4h；
+        # 单周期仍严格走 specs[:cap] 保持逐字节等价（test_fixed_cap_identity）。
+        tf_order: List[str] = []
+        by_tf: Dict[str, List[List[Dict[str, Any]]]] = {}
+        tf_struct_idx: Dict[Tuple[str, Tuple[Any, ...]], int] = {}
+        for s in specs:
+            tf = str(s.get("tf") or "15m")
+            if tf not in by_tf:
+                tf_order.append(tf)
+                by_tf[tf] = []
+            sk = (tf, spec_key({**s, "symbol": ""}))
+            idx = tf_struct_idx.get(sk)
+            if idx is None:
+                idx = len(by_tf[tf])
+                tf_struct_idx[sk] = idx
+                by_tf[tf].append([s])
+            else:
+                by_tf[tf][idx].append(s)
+        if len(tf_order) <= 1:
+            kept = specs[:cap]
+        else:
+            kept = []
+            cursors = {tf: 0 for tf in tf_order}
+            while len(kept) < cap:
+                progressed = False
+                for tf in tf_order:
+                    cur = cursors[tf]
+                    batches = by_tf[tf]
+                    if cur >= len(batches):
+                        continue
+                    batch = batches[cur]
+                    cursors[tf] = cur + 1
+                    progressed = True
+                    rem = cap - len(kept)
+                    if rem <= 0:
+                        break
+                    kept.extend(batch[:rem])
+                    if len(kept) >= cap:
+                        break
+                if not progressed:
+                    break
     n_struct = len({spec_key({**s, "symbol": ""}) for s in kept})
     log.info("spec 条数上限：total_specs=%d cap=%d kept=%d 覆盖结构=%d "
              "(UNIVERSE_STRUCT_CAP=%d × %d 标的, cycle=%d)%s",
@@ -1496,16 +1548,26 @@ def _synthesize_factor_combos(state: Dict[str, Any], max_combos: int = 8) -> Lis
     return combos
 
 
-def _steer_consensus_15m(state: Dict[str, Any], max_specs: int = 6) -> List[Dict[str, Any]]:
-    """定向增发通道：在 15m 周期上优先生成 factor_consensus 多因子共识策略。"""
+def _steer_consensus_15m(
+    state: Dict[str, Any],
+    max_specs: int = 6,
+    tfs: Optional[Sequence[str]] = None,
+    templates: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """定向增发通道：支持多周期与多假设族排程，默认保持 15m + factor_consensus 向后兼容。"""
     if max_specs <= 0:
         return []
+    tfs_list = [str(t) for t in tfs] if tfs else ["15m"]
+    tpl_list = [str(t) for t in templates] if templates else ["factor_consensus"]
     ordered, _scores = _candidate_pool_scored(cycle=state.get("cycle"))
     candidate_factors = ordered or _candidate_factor_pool()
     if _cvd_non_discriminative():
         _non_cvd = [f for f in candidate_factors if str(f).split("@")[0] not in _CVD_CLASS_FACTORS]
         if len(_non_cvd) >= 2:
             candidate_factors = _non_cvd
+    _non_banned = [f for f in candidate_factors if not template_breaker.is_banned(str(f).split("@")[0])]
+    if len(_non_banned) >= 2:
+        candidate_factors = _non_banned
     _failed_sets = _known_failed_factor_sets()
     if len(candidate_factors) < 2:
         return []
@@ -1513,10 +1575,11 @@ def _steer_consensus_15m(state: Dict[str, Any], max_specs: int = 6) -> List[Dict
     specs: List[Dict[str, Any]] = []
     gen, cyc = int(state.get("generation", 1) or 1), int(state.get("cycle", 1) or 1)
     rng = random.Random(gen * 37 + cyc + 7)
-    gates = ("vol_expand", None, "trend_down")
+    gates = ("vol_expand", "trend_up", "trend_down", "vol_squeeze", None)
     consensus_qs = (0.50, 0.65, 0.75, 0.50)
     _feasible_exits = (_EXIT_GEOMETRY_BAND[1], _EXIT_GEOMETRY_BAND[2], _EXIT_GEOMETRY_BAND[6])
-    _cyc_parity, _used_fsets, _pair_pool = cyc % 2, set(), []
+    _swing_exits = ((0.025, 0.075), (0.030, 0.090), (0.025, 0.100))
+    _cyc_parity, _used_fsets, _used_combos, _pair_pool = cyc % 2, set(), set(), []
     for _a in range(len(candidate_factors)):
         for _b in range(_a + 1, len(candidate_factors)):
             _pair = [candidate_factors[_a], candidate_factors[_b]]
@@ -1525,7 +1588,13 @@ def _steer_consensus_15m(state: Dict[str, Any], max_specs: int = 6) -> List[Dict
     if _pair_pool:
         _rot = (cyc * max_specs) % len(_pair_pool)
         _pair_pool = _pair_pool[_rot:] + _pair_pool[:_rot]
+    _triple_pool: Optional[List[List[str]]] = None
+    _multidim = len(tfs_list) > 1 or len(tpl_list) > 1
+
     for i in range(max_specs):
+        tf = tfs_list[i % len(tfs_list)]
+        _phase = i // len(tfs_list) if len(tfs_list) > 1 else 0
+        tpl = tpl_list[(i + _phase) % len(tpl_list)]
         k_count = 2 if (i % 3 != 2 or len(candidate_factors) < 3) else 3
         sample_factors: List[str] = []
         for _try in range(12):
@@ -1540,22 +1609,46 @@ def _steer_consensus_15m(state: Dict[str, Any], max_specs: int = 6) -> List[Dict
             if _fs not in _used_fsets and not sample_factors:
                 sample_factors = cand_pick
         if not sample_factors or frozenset(s.split("@")[0] for s in sample_factors) in _used_fsets:
+            sample_factors = []
             for _pair in _pair_pool:
                 if frozenset(s.split("@")[0] for s in _pair) not in _used_fsets:
                     sample_factors = list(_pair)
                     break
+        if not sample_factors and len(candidate_factors) >= 3:
+            if _triple_pool is None:
+                _triple_pool = []
+                _cap_f = candidate_factors[:14]
+                for _a in range(len(_cap_f)):
+                    for _b in range(_a + 1, len(_cap_f)):
+                        for _c in range(_b + 1, len(_cap_f)):
+                            _tri = [_cap_f[_a], _cap_f[_b], _cap_f[_c]]
+                            if frozenset(s.split("@")[0] for s in _tri) not in _failed_sets:
+                                _triple_pool.append(_tri)
+            for _tri in _triple_pool:
+                if frozenset(s.split("@")[0] for s in _tri) not in _used_fsets:
+                    sample_factors = list(_tri)
+                    break
+        if not sample_factors and _multidim:
+            for _pair in _pair_pool:
+                _fs = frozenset(s.split("@")[0] for s in _pair)
+                if (_fs, tf, tpl) not in _used_combos:
+                    sample_factors = list(_pair)
+                    break
         if not sample_factors:
             continue
-        _used_fsets.add(frozenset(s.split("@")[0] for s in sample_factors))
+        _fs_picked = frozenset(s.split("@")[0] for s in sample_factors)
+        _used_fsets.add(_fs_picked)
+        _used_combos.add((_fs_picked, tf, tpl))
 
         if len(sample_factors) == 2:
-            weights = [0.5, 0.5] if i % 2 == 0 else [0.6, 0.4]
+            weights = [0.5, 0.5] if (i + (i // 4)) % 2 == 0 else [0.6, 0.4]
         else:
             weights = [0.4, 0.3, 0.3]
 
+        _contrast_dir = ((i + _phase + _cyc_parity) % 2 == 1)
         factors_spec = []
         for idx, fname in enumerate(sample_factors):
-            direction = 1 if (idx % 2 == 0 or not fname.startswith("alpha101_004")) else -1
+            direction = -1 if (idx == 1 and (_contrast_dir or fname.startswith("alpha101_004"))) else 1
             factors_spec.append({
                 "name": fname,
                 "weight": weights[idx],
@@ -1563,32 +1656,44 @@ def _steer_consensus_15m(state: Dict[str, Any], max_specs: int = 6) -> List[Dict
                 "params": {},
             })
 
-        gate = gates[i % len(gates)]
+        gate = gates[(i + _phase) % len(gates)]
         cq = consensus_qs[i % len(consensus_qs)]
         _exit_params: Dict[str, Any] = {}
-        if (i // 3 + _cyc_parity) % 2 == 1:
-            _exit_params.update(_atr_exit_variant())
+        # D-142: 优先 >=50% ATR 动态出场（2/3 ATR, 1/3 固定波段）；1h/4h 放宽波段止盈止损间距。
+        if (i + _cyc_parity) % 3 != 0:
+            if tf in ("1h", "4h"):
+                _exit_params.update({"sl_atr": 2.0, "tp_atr": 6.0, "trail_atr": 2.5})
+            else:
+                _exit_params.update(_atr_exit_variant())
         else:
-            _ex = _feasible_exits[(i // 2) % len(_feasible_exits)]
+            if tf in ("1h", "4h"):
+                _ex = _swing_exits[(i // 2) % len(_swing_exits)]
+            else:
+                _ex = _feasible_exits[(i // 2) % len(_feasible_exits)]
             _exit_params["sl"] = _ex[0]
             _exit_params["tp"] = _ex[1]
-            _exit_params["trail"] = _pick_trail(_ex[0], 2, _ex[1])
+            _exit_params["trail"] = _pick_trail(_ex[0], i, _ex[1])
 
+        _score_th = 0.50 if tpl == "factor_rank" else 0.65
+        _params: Dict[str, Any] = {
+            "factors": factors_spec,
+            "method": "weighted_score",
+            "score_threshold": _score_th,
+            "state_gate": gate,
+            **_exit_params,
+        }
+        if tpl == "factor_consensus":
+            _params["consensus_q"] = cq
+
+        _cq_tag = f"|cq={cq}" if tpl == "factor_consensus" else ""
         spec = {
-            "template": "factor_consensus",
+            "template": tpl,
             "symbol": "BTCUSDT",
-            "tf": "15m",
-            "params": {
-                "factors": factors_spec,
-                "method": "weighted_score",
-                "score_threshold": 0.65,
-                "consensus_q": cq,
-                "state_gate": gate,
-                **_exit_params,
-            },
+            "tf": tf,
+            "params": _params,
             "rationale": (
-                f"R1定向增发[factor_consensus@15m]: {'+'.join(sample_factors)}"
-                f"|gate={gate or 'none'}|cq={cq}"
+                f"D-142定向增发[{tpl}@{tf}]: {'+'.join(sample_factors)}"
+                f"|gate={gate or 'none'}{_cq_tag}"
             ),
         }
         norm_s = _normalize(spec)
@@ -2764,7 +2869,12 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         for s in combos:
             if s not in specs:
                 specs.append(s)
-        steered = _steer_consensus_15m(state, max_specs=30)
+        steered = _steer_consensus_15m(
+            state,
+            max_specs=30,
+            tfs=_STEER_MULTITF_SCHEDULE,
+            templates=_STEER_TEMPLATE_SCHEDULE,
+        )
         for s in steered:
             if s not in specs:
                 specs.append(s)
