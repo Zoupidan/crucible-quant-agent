@@ -676,6 +676,10 @@ def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, An
             "assessment": d.get("assessment"),
         }
 
+    def _read_engineering_briefs() -> List[Dict[str, Any]]:
+        eb_file = Path(p.get("engineering_briefs_file") or (ev_dir / "engineering_briefs.json"))
+        return ceo_review.load_engineering_briefs(path=eb_file, top=3)
+
     return {
         "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "state": state_summary,
@@ -686,6 +690,7 @@ def collect_live_context(paths: Optional[Dict[str, Any]] = None) -> Dict[str, An
         "pending_zone_proposals": _safe_section(_read_zone_proposals, "zone_proposals", errors, []),
         "active_hotfixes": _safe_section(_read_active_hotfixes, "active_hotfixes", errors, []),
         "ceo_review_latest": _safe_section(_read_ceo_review_brief, "ceo_review_latest", errors, {}),
+        "engineering_briefs": _safe_section(_read_engineering_briefs, "engineering_briefs", errors, []),
         "errors": errors,
     }
 
@@ -1117,6 +1122,7 @@ def _build_ceo_prompt(
     ctx_json = json.dumps(live_ctx, ensure_ascii=False, default=str)[:8500]
     turns_json = json.dumps(recent_turns[-4:], ensure_ascii=False, default=str)[:1800]
     reply_ctx = reply_to_text[:600] if reply_to_text else ""
+    briefs_ctx = ceo_review.format_engineering_briefs(live_ctx.get("engineering_briefs") or [])
 
     return (
         "你就是老板在微信 / Telegram 群里一起盯盘聊天的研发合伙人兼系统 CEO，有点人味、直接、实在、接地气，别装、别背书。\n\n"
@@ -1149,6 +1155,7 @@ def _build_ceo_prompt(
         '  5) {"type": "zone_proposal_reject", "proposal_id": "CR-...", "file": "...", "note": "..."}\n'
         '  6) {"type": "zone_proposal_approve", "proposal_id": "CR-...", "file": "...", "note": "..."}\n\n'
         f"【实时系统数据（仅内部参考，回答时全翻成大白话）】\n{ctx_json}\n\n"
+        + (f"【近期平台工程升级（内部背景，老板问及新功能/路线时按大白话讲）】\n{briefs_ctx}\n\n" if briefs_ctx else "")
         + (f"【老板回复的原消息】\n{reply_ctx}\n\n" if reply_ctx else "")
         + f"【近期对话（最多4轮）】\n{turns_json}\n\n"
         f"【老板当前消息】\n{user_text}\n\n"

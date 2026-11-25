@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+from pathlib import Path
 import time
 
 import llm
@@ -24,6 +25,7 @@ from state import load, read_json, write_json_atomic
 
 log = logging.getLogger("ceo_review")
 
+_IMPORT_D_EVOLUTION = D_EVOLUTION
 HOTFIX_FILE = os.path.join(str(D_EVOLUTION), "audit_hotfixes.json")
 REVIEW_FILE = os.path.join(str(D_EVOLUTION), "ceo_review_latest.json")
 ORDERS_FILE = os.path.join(str(D_EVOLUTION), "ceo_orders.json")
@@ -181,6 +183,102 @@ def triage_ceo_orders(orders_file=None, now=None):
         "suicidal_rejected": suicidal_rejected,
         "total": len(orders),
     }
+
+
+def _evolution_dir():
+    """动态解析 evolution 目录，同时兼容 patch ceo_review.D_EVOLUTION 与 config.D_EVOLUTION。"""
+    if D_EVOLUTION != _IMPORT_D_EVOLUTION:
+        return Path(D_EVOLUTION)
+    import config as _cfg
+    return Path(getattr(_cfg, "D_EVOLUTION", D_EVOLUTION))
+
+
+def load_engineering_briefs(path=None, top=3):
+    """只读加载 engineering_briefs.json 最新 top 条简报。
+
+    支持 list 或 {"briefs": [...]} 两种顶层格式；文件不存在静默返回 []，
+    JSON 损坏或结构异常显式记录 log.warning 并返回 []。
+    """
+    target = Path(path) if path is not None else (_evolution_dir() / "engineering_briefs.json")
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        log.warning("读取工程简报失败(%s): %s", target, e)
+        return []
+
+    try:
+        parsed = json.loads(raw_text)
+    except (ValueError, TypeError) as e:
+        log.warning("工程简报 JSON 解析失败(%s): %s", target, e)
+        return []
+
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict) and isinstance(parsed.get("briefs"), list):
+        items = parsed["briefs"]
+    else:
+        log.warning("工程简报格式异常(%s): 期望 list 或 {'briefs': [...]}", target)
+        return []
+
+    valid = [x for x in items if isinstance(x, dict)]
+    if top is not None and int(top) > 0:
+        valid = valid[-int(top):]
+
+    out = []
+    for row in valid:
+        raw_notes = row.get("ceo_action_notes")
+        if isinstance(raw_notes, list):
+            notes = [str(n).strip()[:160] for n in raw_notes if str(n or "").strip()][:5]
+        elif isinstance(raw_notes, str) and raw_notes.strip():
+            notes = [raw_notes.strip()[:160]]
+        else:
+            notes = []
+        out.append({
+            "id": str(row.get("id") or "").strip(),
+            "at": str(row.get("at") or "").strip(),
+            "title": str(row.get("title") or "").strip(),
+            "summary": str(row.get("summary") or "").strip()[:300],
+            "ceo_action_notes": notes,
+            "next_roadmap": str(row.get("next_roadmap") or "").strip()[:220],
+        })
+    return out
+
+
+def format_engineering_briefs(briefs):
+    """将工程简报列表格式化为紧凑文本块；为空时返回空串。"""
+    if not briefs:
+        return ""
+    lines = []
+    for b in briefs:
+        if not isinstance(b, dict):
+            continue
+        bid = str(b.get("id") or "?").strip()
+        title = str(b.get("title") or "").strip()
+        at = str(b.get("at") or "").strip()
+        head = f"- [{bid}] {title}" + (f" ({at})" if at else "")
+        lines.append(head.strip())
+        if b.get("summary"):
+            lines.append(f"  摘要: {b['summary']}")
+        notes = b.get("ceo_action_notes") or []
+        if notes:
+            lines.append("  CEO注意: " + "; ".join(str(n) for n in notes))
+        if b.get("next_roadmap"):
+            lines.append(f"  后续路线: {b['next_roadmap']}")
+    return "\n".join(lines)
+
+
+def _engineering_briefs_digest(top=3):
+    """返回最新 top 条工程升级简报文本块（供每日 CEO 评估 prompt 注入）。"""
+    briefs = load_engineering_briefs(top=top)
+    body = format_engineering_briefs(briefs)
+    if not body:
+        return ""
+    return (
+        "【近期平台工程升级简报（最新已落地能力与路线，勿对已上线改动重复下修复单）】\n"
+        + body
+    )
 
 
 def _tail_jsonl_counts(path, keys, max_lines=400):
@@ -359,10 +457,12 @@ def run_ceo_system_review(state=None, force=False, dry_run=False):
         triage_ceo_orders()
     mats = _collect_materials(state)
     material_text = json.dumps(mats, ensure_ascii=False, default=str)[:9000]
+    briefs_block = _engineering_briefs_digest(top=3)
 
     prompt = (
         "你是本量化研究系统的 CEO，执行每日系统体检（bug 审查与修复授权）。\n"
-        "以下是近 24h 的系统体检材料（回报分布 / 产出漏斗 / Worker 失败遥测 / 成本 / 审计拒绝 / 经验教训 / 现有待办队列）：\n"
+        + (f"{briefs_block}\n\n" if briefs_block else "")
+        + "以下是近 24h 的系统体检材料（回报分布 / 产出漏斗 / Worker 失败遥测 / 成本 / 审计拒绝 / 经验教训 / 现有待办队列）：\n"
         f"{material_text}\n\n"
         "任务：根据回报与产出情况，判断系统哪里有 bug 或结构性异常，并下达修复指令。\n"
         "判断标准（从严）：只有【可操作的工程缺陷】才下单（报错、静默失败、数据口径错误、"

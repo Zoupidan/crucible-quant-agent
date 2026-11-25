@@ -11,6 +11,9 @@ import os
 import re
 import time
 import logging
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -689,6 +692,103 @@ def _drain_worker_hypotheses() -> List[str]:
     return out[:8]
 
 
+_ARXIV_ATOM_NS = {
+    "atom": "http://www.w3.org/2005/Atom",
+    "arxiv": "http://arxiv.org/schemas/atom",
+}
+
+
+def fetch_arxiv_quant_papers(
+    categories: Sequence[str] = ("q-fin.TR", "q-fin.PM", "q-fin.ST"),
+    max_results: int = 5,
+    timeout: int = 15,
+) -> List[Dict[str, str]]:
+    """Fetch recent quantitative finance papers from arXiv Atom API (pure stdlib).
+
+    Fail-visible: logs a warning and returns [] on any network/parse error.
+    """
+    try:
+        cats = [str(c).strip() for c in (categories or ()) if str(c).strip()]
+        if not cats:
+            cats = ["q-fin.TR", "q-fin.PM", "q-fin.ST"]
+        search_query = " OR ".join(f"cat:{c}" for c in cats)
+        query = urllib.parse.urlencode(
+            {
+                "search_query": search_query,
+                "sortBy": "submittedDate",
+                "sortOrder": "descending",
+                "max_results": max(1, int(max_results)),
+            },
+            quote_via=lambda s, safe, encoding, errors: urllib.parse.quote_plus(
+                s, safe=":", encoding=encoding, errors=errors
+            ),
+        )
+        url = f"https://export.arxiv.org/api/query?{query}"
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_xml = resp.read()
+        root = ET.fromstring(raw_xml)
+        entries = root.findall("atom:entry", _ARXIV_ATOM_NS)
+        if not entries:
+            entries = root.findall("entry")
+        papers: List[Dict[str, str]] = []
+        for entry in entries:
+            raw_id = (
+                entry.findtext("atom:id", default="", namespaces=_ARXIV_ATOM_NS)
+                or entry.findtext("id", default="")
+            ).strip()
+            if "/abs/" in raw_id:
+                arxiv_id = raw_id.split("/abs/", 1)[-1].strip()
+            else:
+                arxiv_id = raw_id.rstrip("/").split("/")[-1].strip()
+            raw_title = (
+                entry.findtext("atom:title", default="", namespaces=_ARXIV_ATOM_NS)
+                or entry.findtext("title", default="")
+            )
+            title = re.sub(r"\s+", " ", raw_title).strip()
+            raw_summary = (
+                entry.findtext("atom:summary", default="", namespaces=_ARXIV_ATOM_NS)
+                or entry.findtext("summary", default="")
+            )
+            summary = re.sub(r"\s+", " ", raw_summary).strip()[:320]
+            published = (
+                entry.findtext("atom:published", default="", namespaces=_ARXIV_ATOM_NS)
+                or entry.findtext("published", default="")
+            ).strip()
+            prim_el = entry.find("arxiv:primary_category", _ARXIV_ATOM_NS)
+            cat_el = entry.find("atom:category", _ARXIV_ATOM_NS)
+            if cat_el is None:
+                cat_el = entry.find("category")
+            category = ""
+            if prim_el is not None:
+                category = str(prim_el.attrib.get("term") or "").strip()
+            if not category and cat_el is not None:
+                category = str(cat_el.attrib.get("term") or "").strip()
+            if not title and not arxiv_id:
+                continue
+            papers.append({
+                "arxiv_id": arxiv_id,
+                "title": title,
+                "summary": summary,
+                "published": published,
+                "category": category,
+            })
+        return papers
+    except Exception as e:  # noqa: BLE001
+        log.warning("arXiv 拉取失败: %s", e)
+        return []
+
+
+def _fetch_live_market_snapshot() -> Dict[str, Any]:
+    """Safely fetch live BTCUSDT perpetual market snapshot via llm.fetch_live_market_metrics."""
+    try:
+        data = llm.fetch_live_market_metrics("BTCUSDT")
+        return data if isinstance(data, dict) else {}
+    except Exception as e:  # noqa: BLE001
+        log.warning("实时永续行情快照获取失败: %s", e)
+        return {}
+
+
 def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Rate-limited (6h) external non-OHLCV quant research via llm.chat_search.
 
@@ -709,6 +809,33 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
             "age_s": int(now_ts - newest_ts),
         }
 
+    papers = fetch_arxiv_quant_papers()
+    mkt = _fetch_live_market_snapshot()
+    arxiv_block = ""
+    if papers:
+        arxiv_lines = []
+        for p in papers[:5]:
+            pid = str(p.get("arxiv_id") or "").strip()
+            pub = str(p.get("published") or "").strip()[:10]
+            title = str(p.get("title") or "").strip()
+            summ = str(p.get("summary") or "").strip()
+            arxiv_lines.append(f"- [{pid}] ({pub}) {title}: {summ}")
+        arxiv_block = "\n\n[arXiv 最新量化文献]\n" + "\n".join(arxiv_lines)
+
+    mkt_block = ""
+    if isinstance(mkt, dict) and any(
+        mkt.get(k) is not None for k in ("price", "price_change_24h", "funding_rate")
+    ):
+        mkt_parts = []
+        if mkt.get("price") is not None:
+            mkt_parts.append(f"BTC价格={mkt['price']}")
+        if mkt.get("price_change_24h") is not None:
+            mkt_parts.append(f"24h涨跌={mkt['price_change_24h']}%")
+        if mkt.get("funding_rate") is not None:
+            mkt_parts.append(f"资金费率={mkt['funding_rate']}")
+        if mkt_parts:
+            mkt_block = "\n\n[实时永续微结构]\n- " + ", ".join(mkt_parts)
+
     worker_hyps = _drain_worker_hypotheses()
     wh_block = ""
     if worker_hyps:
@@ -728,6 +855,8 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
         "2. TradFi 美股/欧亚开盘跳空与日内时段漂移（session open-gap & intraday drift / session_open_drift）\n"
         "3. 跨资产 BTC 领涨滞后传导（cross-asset BTC lead-lag / btc_lead_lag）\n"
         "4. 波动率期限结构与清算瀑布微结构（volatility term-structure & liquidation cascades）\n"
+        + arxiv_block
+        + mkt_block
         + wh_block
         + avoid_block
         + "\n\n严格输出 JSON 对象：\n"
@@ -753,6 +882,8 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
         }
 
     src_tag = "worker_hypothesis+chat_search" if worker_hyps else "chat_search"
+    paper_refs = [p["arxiv_id"] for p in papers[:5] if p.get("arxiv_id")]
+    ext_status = "arxiv_ok" if papers else "arxiv_empty_fallback"
     have_topics = {str(b.get("topic") or "").strip().lower() for b in existing}
     new_briefs: List[Dict[str, Any]] = []
     ts_str = now_iso()
@@ -777,6 +908,8 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
             "exit_hint": exit_hint,
             "at": ts_str,
             "source": src_tag,
+            "paper_refs": paper_refs,
+            "external_fetch_status": ext_status,
         })
 
     if not new_briefs:

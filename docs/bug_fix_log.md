@@ -7146,3 +7146,16 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **回滚点**：
   - 本地 Git 标签：`pre-d143-deep-treatment-20261126`
   - VPS 备份目录：`/home/ubuntu/backup_d143_20261126/`（含全部核心 `.py` 与 `state/relax_state.json`）
+---
+
+## [2026-11-26] D-144 终态自主研究规格书落地与 P0 三线打通（预检 `_symbol` / arXiv 真文献 / 6h 原生流定时采集 / CEO 工程简报）
+
+- **现象**：
+  1. D-143 上线后 `cycle=18048` 实盘日志出现 `[STRAT-DEGRADED] funding_crowding 拿不到标的：params._symbol 为空`，`strategy._filter_structurally_degenerate` 预检调用 `compute_factor_series` 时未传 `_symbol`/`_tf`。
+  2. `learn.py` 缺少公开学术文献真实数据源；VPS 上 Binance `OI / taker_ls / top_pos_ls / top_acct_ls`（仅 ~30 天滚动历史）与 `cross_basis` 缺少定时增量采集守护任务。
+  3. 终态验收标准与 `deliver.py` / `self_improve.py` / 新结构断口尚未文档化，且 CEO（`tg_ceo_bridge` / `ceo_review`）无持久化工程升级简报上下文。
+- **修法（全部非禁区，纯标准库，严格 LF）**：
+  1. **终态规格书**：新增 [`docs/AUTONOMOUS_RESEARCH_ENDSTATE_SPEC.md`](AUTONOMOUS_RESEARCH_ENDSTATE_SPEC.md) 定义 5 条可机检硬验收标准、6 大结构断口与 P0–P3 路线。
+  2. **预检透传与真 arXiv 文献**：[`strategy.py`](../trading/agent/nodes/strategy.py) `_filter_structurally_degenerate` 按 `(symbol, tf)` 缓存并注入 `params={"_symbol": sym, "_tf": tf}`（`btc_lead_lag` 对非 BTC 候选按真实 `spec["symbol"]` 评估）；[`learn.py`](../trading/agent/nodes/learn.py) 新增 `fetch_arxiv_quant_papers()`（Atom XML 解析 `q-fin.TR/PM/ST`）与 `_fetch_live_market_snapshot()` 注入 `llm.chat_search()` 并记录 `paper_refs`。
+  3. **6h 原生流定时采集与 CEO 简报感知**：新增 [`trading/scripts/collect_alt_data.py`](../trading/scripts/collect_alt_data.py) 与 [`trading-alt-data.service`](../trading/deploy/trading-alt-data.service)/[`.timer`](../trading/deploy/trading-alt-data.timer) 持续积累 `funding`/`oi`/`taker_ls`/`top_pos_ls`/`top_acct_ls`/`basis` 并落盘 `data/alt_data_status.json`；[`ceo_review.py`](../trading/agent/ceo_review.py) 与 [`tg_ceo_bridge.py`](../trading/agent/tg_ceo_bridge.py) 接入 `evolution/engineering_briefs.json`。
+- **回滚点**：非禁区增量改动，可直接 `git revert <commit>` 并 `systemctl disable --now trading-alt-data.timer`。

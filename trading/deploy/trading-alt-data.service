@@ -1,0 +1,17 @@
+[Unit]
+Description=HK Trading Agent - Incremental Alt-Data Collector (D-144)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/trading
+Environment=PYTHONUNBUFFERED=1
+Environment=TRADING_HOME=/home/ubuntu/trading
+ExecStart=/usr/bin/python3 /home/ubuntu/trading/scripts/collect_alt_data.py
+TimeoutStartSec=600
+NoNewPrivileges=true
+SyslogIdentifier=trading-alt-data
+StandardOutput=journal
+StandardError=journal

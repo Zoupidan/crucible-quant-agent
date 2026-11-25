@@ -1,0 +1,11 @@
+[Unit]
+Description=Run HK Trading Agent incremental alt-data collector every 6 hours
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+Persistent=true
+Unit=trading-alt-data.service
+
+[Install]
+WantedBy=timers.target

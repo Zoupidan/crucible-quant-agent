@@ -1907,7 +1907,7 @@ def _filter_structurally_degenerate(specs, min_co=None, cycle=None, channel_stat
 
     **不**据 E2（无共激活）剔除 —— "不共振"本身不等于退化，可能只是各自择时。
 
-    因子序列按 (名称, tf) 缓存，20 个候选通常只需算 ~30 个因子（约 20 秒）。
+    因子序列按 (名称, symbol, tf) 缓存，20 个候选通常只需算 ~30 个因子（约 20 秒）。
     任何异常都按"不剔除"处理（绝不因核验失败而饿死搜索）。
 
     D-137（A1 零轮归因）：新增 `channel_stats`（各生成通道的产出数）。
@@ -1927,30 +1927,33 @@ def _filter_structurally_degenerate(specs, min_co=None, cycle=None, channel_stat
         except Exception as e:  # noqa: BLE001
             _min_co = _degrade("struct_min_co", e, "use_literal_default", 50)
     _min_co = int(_min_co)
-    _rows_cache: Dict[str, Any] = {}
+    _rows_cache: Dict[Any, Any] = {}
     _sig_cache: Dict[Any, Any] = {}
 
-    def _rows(tf):
+    def _rows(symbol="BTCUSDT", tf="15m"):
         """本节点用的行窗口：与 worker / 终审**同口径**（config.window_rows 单一真源）。
         窗口在数据边界施加，此处不再自行截断。"""
-        if tf not in _rows_cache:
+        sym = str(symbol or "BTCUSDT").strip().upper() or "BTCUSDT"
+        rk = (sym, tf)
+        if rk not in _rows_cache:
             try:
                 import data as _data
-                r, _note = _data.get_bars("BTCUSDT", tf,
+                r, _note = _data.get_bars(sym, tf,
                                           window=config.window_rows(tf))
-                _rows_cache[tf] = r
+                _rows_cache[rk] = r
             except Exception as e:  # noqa: BLE001
-                _rows_cache[tf] = _degrade("combo_rows", e, "no_rows", [])
-        return _rows_cache[tf]
+                _rows_cache[rk] = _degrade("combo_rows", e, "no_rows", [])
+        return _rows_cache[rk]
 
-    def _series(name, tf):
-        ck = (name, tf)
+    def _series(name, tf, symbol="BTCUSDT"):
+        sym = str(symbol or "BTCUSDT").strip().upper() or "BTCUSDT"
+        ck = (name, sym, tf)
         if ck not in _sig_cache:
             try:
                 import factor_combo as _fc
-                r = _rows(tf)
+                r = _rows(sym, tf)
                 s = _fc.compute_factor_series(
-                    {"name": name, "weight": 1.0, "params": {}}, r,
+                    {"name": name, "weight": 1.0, "params": {"_symbol": sym, "_tf": tf}}, r,
                     [float(x["close"]) for x in r], [float(x["high"]) for x in r],
                     [float(x["low"]) for x in r], [float(x["volume"]) for x in r])
                 _sig_cache[ck] = s if s and len(s) == len(r) else None
@@ -1962,12 +1965,15 @@ def _filter_structurally_degenerate(specs, min_co=None, cycle=None, channel_stat
     for s in specs or []:
         fs = (s.get("params") or {}).get("factors") or []
         tf = s.get("tf") or "15m"
+        spec_sym = str(s.get("symbol") or "BTCUSDT").strip().upper() or "BTCUSDT"
         if s.get("template") not in MULTIFACTOR_TEMPLATES or len(fs) < 2:
             out.append(s)
             continue          # 单因子/单模板不属本过滤范围（其命运由 D-045 先验决定）
         series, ok = [], True
         for f in fs:
-            ser = _series(str(f.get("name") or ""), tf)
+            fname = str(f.get("name") or "")
+            eval_sym = spec_sym if (fname == "btc_lead_lag" and spec_sym != "BTCUSDT") else "BTCUSDT"
+            ser = _series(fname, tf, symbol=eval_sym)
             if ser is None:
                 ok = False
                 break
@@ -1984,7 +1990,7 @@ def _filter_structurally_degenerate(specs, min_co=None, cycle=None, channel_stat
             for j in range(i + 1, len(series)):
                 a, b = series[i], series[j]
                 co = same = 0
-                for t in range(n):
+                for t in range(min(len(a), len(b))):
                     x, y = a[t], b[t]
                     if x != 0 and y != 0:
                         co += 1
