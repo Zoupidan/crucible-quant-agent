@@ -24,7 +24,7 @@ HK-交易Agent交接/
     ├── quarantine_lookahead.py        # 前视因子离线隔离应急工具
     ├── _research/                     # btgates.py / calib_pbo.py 统计研究模块
     ├── agent/
-    │   ├── *.py                       # 55 个核心引擎/基础设施/治理模块（含 D-141/D-145 新增 tg_ceo_bridge / hypothesis_registry / portfolio_engine）
+    │   ├── *.py                       # 56 个核心引擎/基础设施/治理模块（含 D-141/D-145/D-147 新增 tg_ceo_bridge / hypothesis_registry / portfolio_engine / dsr_effective）
     │   ├── nodes/                     # 15 个 State Graph 进化节点 + __init__.py
     │   └── signals_custom/            # 854 个 AST 沙箱信号插件 + registry.json
     ├── deploy/                        # 15 个生产 systemd unit 与运维脚本（含 trading-tg-ceo.service、trading-alt-data.{service,timer}）
@@ -92,6 +92,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 |---|---|---|---|
 | `objective_floor.py` | 158 | 董事会三条不可放宽底线：F1 非对称盈亏比 ≥1.50 / F2 年换手 ≥52 / F3 周内持仓 ≤7d | 否 |
 | `regime_eval.py` | 948 | 行情状态（Regime）条件内期望与样本充分性侧车计算 | 否 |
+| `dsr_effective.py` | 200 | D-147 DSR 有效 N（去标的唯一结构簇数，下限 2500）与分层 V（(template,tf) 层内去均值 MAD，下限 max(0.5/years,0.5)），`[DSR-D147]` 新旧口径并列日志 | 否 |
 | `trials_ledger.py` | 868 | Welford 在线试验台账、`var_trials` 实测估算、日聚合与 DSR 统计输入 | 否 |
 | `combo_structure.py` | 467 | 因子组合结构合规扫描、去重与结构可信度先验 | 否 |
 | `lifespan_window.py` | 276 | D-056 策略寿命/频次映射诊断窗口单一真源 | 否 |

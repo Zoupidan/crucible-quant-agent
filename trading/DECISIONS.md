@@ -5445,3 +5445,44 @@ RedVerifier 对 `funding_crowding` / `session_open_drift` 报「源码不可定�
 ① 长窗口回测中覆盖段只占尾部 ⇒ 因子在早期样本为 0，IC/终审评估对其天然不利，需随数据累积复评；② fail-closed 后若某回测路径确实漏传 `_symbol` 将显式报错——需观察线上日志是否出现该 ValueError；③ **另记**：线上 OOS E 门槛实为 **+0.15R**（放宽阶梯生效），而代码注释写 0.20R，注释与实效不一致，待单独裁定是否修注释。
 ### 5. 回滚
 `git revert bdc1604`；VPS 用 `/home/ubuntu/backup_d146_20261126/` 还原 `factor_combo.py` 并重启 `trading-agent`。
+
+---
+
+## 108. D-147（2026-11-26）— DSR 有效 N / 分层 V 口径修正 + deliver 逐笔一致 + 假设↔因子绑定 + 组合 OOS 收益
+
+**授权来源**：待补证。**提交**：本地 `5bb77d5`；VPS `e6dcd86` / `9c2d247`。禁区授权 `guard.grant(['deliver.py','nodes/evolve.py'], ...)`，2026-11-26 06:19 起有效 24h；`evolve.py` D-006 哈希 `dc35ee72aa3eb45fb8a647fda71eb6c6`。
+**改动范围**：`deliver.py`、`nodes/evolve.py`、`nodes/strategy.py`、`hypothesis_registry.py`、`portfolio_engine.py`、`trials_ledger.py`；新模块 `dsr_effective.py`；新测试 `test_d145_p2p3_followup.py`、`test_d146_deliver_pnl_reconcile.py`、`test_d147_dsr_effective_n_v.py`（14 文件 +947/−26）。
+
+### 1. 裁定
+① **DSR 口径（`dsr_effective.py`，`trials_ledger` 接入）**：修正前 N=545,195（Welford 累计全历史，每标的、每次重跑各计一次）、V=2.198、SR0=7.04，过门需年化 SR≈8，正对照 SR 1/1.5/2 的 p≈1，对现实策略构造性不可达。修正后 N 取去标的后唯一结构簇数（下限 2500）；V 按 (template,tf) 分层、层内去均值后取 MAD（下限 max(0.5/years, 0.5)）。线上台账估算 N=2500（簇 1246）、V=2.537、SR0=5.59。p 阈值不变；日志新增 `[DSR-D147]` 行，同时打印新旧口径。
+② **deliver 逐笔一致**：ATR 改为 `atr14[i-1]/open` 并夹在 [0.002, 0.15]；实现 `breakeven_r`；`StrategyDecision` 增加 `leverage`；`_sig` 注入 `_signal_mode`；新增 `simulate()` 复用 `backtest_lib.run_backtest`；manifest 增加 `template` 字段。
+③ **假设↔因子绑定**：`strategy` 新增 `_directed_hypothesis_specs`（每轮 ≤2 条）；`mark_testing(factors=)` 回填因子，使证伪可触发。
+④ **组合 OOS 收益**：终审通过时写入 `evolution/oos_returns/`，经 `evaluate_from_pop` 传入 `returns_by_key`。
+### 2. 验收
+负对照 2000 个零 edge 策略假阳性率 0/2000；正对照 SR 1.5/2/3 过门率 0/0/0.245；三族 × 四种出场共 12 组逐笔对账全部通过（`test_d146_deliver_pnl_reconcile.py`）。
+### 3. 明确不做
+不改 p 阈值、不放宽终审底线；双腿配对、横截面轮动等新结构推迟到 DSR 可达后再评估。
+### 4. 已知未闭合
+① SR<3 仍过不了 DSR——3 年样本 + N 下限 2500 的功效限制，非 bug；② `trials_clusters.json` 只能从在库窗口回填，已裁剪历史无法恢复；③ `evolve_gate` 的 `dsr_inputs` 白名单未加 `*_legacy` 字段；④ BNK 实盘端对 `leverage` 字段契约未核对。
+### 5. 回滚
+本地 tag `pre-d147-dsr`、`pre-d146-deliver`；VPS 备份 `/home/ubuntu/backup_d147_20261126/`。
+
+---
+
+## 109. D-148 / D-148b（2026-11-26）— 测试上下文硬禁真实外发（Telegram 测试刷屏根因修复）
+
+**授权来源**：待补证。**提交**：本地 `794213c`、`a1a6c0e`（D-148b）。
+**改动范围**：`trading/agent/notify.py`（+27）、`trading/tests/_gate15_guard.py`、新测试 `trading/tests/test_d148_no_real_notify_in_tests.py`。
+
+### 1. 裁定
+① **事故**：2026-11-26 06:12–06:16 Telegram 董事会频道连续收到 5 条「Level 6 cycle=500」刷屏。
+② **根因**：本地子代理跑 `test_relax_ladder` 时真实外发——`notify._deliver` 只认 `DSH_TEST_MODE`/`NOTIFY_SINK`，不认 pytest/unittest 运行器标记；`load_env` 在 import 时即加载 `agent.env` 真实 token；gate15 socket 间谍只在被 import 时生效，单文件运行时不在场。
+③ **修法**：`notify._send_via_bridge` 与 `_send_direct` 首行调用 `_real_net_forbidden`，测试上下文外发恒为 0（含 `high=True`）；新增 `test_d148` 共 7 用例（含反控）；gate15 增加 `ORIGINALS`。
+### 2. 验收
+全量 1726 tests OK（skipped=13）。处置：期间线上服务停机，06:30 恢复，三服务 active，cycle 18062。
+### 3. 明确不做
+不改通知业务语义与 relax_ladder 逻辑。
+### 4. 已知未闭合
+① relax_ladder 仍处 Level 6 终态，靠 `was_terminal` 防重复通知；② Q010 压力费差依旧。
+### 5. 回滚
+`git revert a1a6c0e 794213c`。

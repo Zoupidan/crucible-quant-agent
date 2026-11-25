@@ -7171,3 +7171,26 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **回滚点**：
   - 本地 Git 标签：`pre-d145-p1p2p3-20261126`
   - VPS 备份目录：`/home/ubuntu/backup_d145_20261126/`（含全部 10 个 `.py` 与原 `implement_queue.json`）
+
+---
+
+## [2026-11-26] D-147 DSR 口径构造性不可达修正 + deliver 逐笔一致 + 假设↔因子绑定 + 组合 OOS 收益
+
+- **现象**：旧 DSR 口径 N=545,195（Welford 累计全历史，每标的、每次重跑各计一次）、V=2.198、SR0=7.04，过门需年化 SR≈8；正对照 SR 1/1.5/2 的 p≈1，对现实策略构造性不可达。deliver 交付包与引擎逐笔不一致；假设不回填因子永不证伪；组合引擎缺 OOS 收益序列。
+- **修法**：新模块 [`dsr_effective.py`](../trading/agent/dsr_effective.py)（N=去标的唯一结构簇数，下限 2500；V 按 (template,tf) 分层、层内去均值 MAD，下限 max(0.5/years,0.5)），`trials_ledger` 接入，日志 `[DSR-D147]` 并列新旧口径，p 阈值不变；线上估算 N=2500（簇 1246）、V=2.537、SR0=5.59。deliver：ATR=`atr14[i-1]/open` 夹 [0.002,0.15]、实现 `breakeven_r`、`StrategyDecision.leverage`、`_sig` 注入 `_signal_mode`、`simulate()` 复用 `backtest_lib.run_backtest`、manifest 加 `template`；`_directed_hypothesis_specs`（每轮 ≤2）+ `mark_testing(factors=)`；终审通过写 `evolution/oos_returns/` 经 `evaluate_from_pop` 传 `returns_by_key`。
+- **验收**：负对照 0/2000 假阳性；正对照 SR 1.5/2/3 过门率 0/0/0.245；12 组逐笔对账通过。禁区 `deliver.py`、`nodes/evolve.py` 已 `guard.grant`（06:19，24h）；`evolve.py` D-006 哈希 `dc35ee72aa3eb45fb8a647fda71eb6c6`。
+- **提交**：本地 `5bb77d5`；VPS `e6dcd86`/`9c2d247`。
+- **回滚点**：tag `pre-d147-dsr`、`pre-d146-deliver`；VPS `/home/ubuntu/backup_d147_20261126/`。
+- **风险/未闭合**：SR<3 仍过不了 DSR（功效限制，非 bug）；`trials_clusters.json` 已裁剪历史不可恢复；`evolve_gate` `dsr_inputs` 白名单未加 `*_legacy`；BNK 实盘端 `leverage` 契约未核对。
+
+---
+
+## [2026-11-26] D-148 测试运行真实外发 Telegram（董事会频道刷屏）
+
+- **现象**：06:12–06:16 Telegram 董事会频道连续收到 5 条「Level 6 cycle=500」。
+- **根因**：本地子代理跑 `test_relax_ladder` 时真实外发：`notify._deliver` 只认 `DSH_TEST_MODE`/`NOTIFY_SINK`，不认 pytest/unittest 运行器标记；`load_env` import 时即加载 `agent.env` 真实 token；gate15 socket 间谍只在被 import 时生效，单文件运行时不在场。
+- **修法**：[`notify.py`](../trading/agent/notify.py) `_send_via_bridge`/`_send_direct` 首行调用 `_real_net_forbidden`，测试上下文外发恒为 0（含 `high=True`）；新增 `test_d148` 7 用例（含反控）；gate15 增加 `ORIGINALS`。
+- **验收**：全量 1726 tests OK（skipped=13）；线上服务停机期间处置，06:30 恢复三服务 active，cycle 18062。
+- **提交**：`794213c`、`a1a6c0e`。
+- **回滚点**：`git revert a1a6c0e 794213c`。
+- **风险/未闭合**：relax_ladder 仍处 Level 6 终态，靠 `was_terminal` 防重复通知；Q010 压力费差依旧。

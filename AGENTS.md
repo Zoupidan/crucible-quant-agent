@@ -105,10 +105,11 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 
 | # | 项 | 当前状态 |
 |---|---|---|
-| 1 | **VPS 主循环状态** | 运行中：2026-11-26 实测 `trading-agent` / `trading-tg-ceo` / `trading-alt-data.timer` 三服务 active，cycle≈18058。已合入至 D-146（`bdc1604`，流因子覆盖地板清零修复）。 |
-| 2 | **`validated_count = 0` 与 D-145/D-146 观察** | validated=0；D-145 P1–P3 骨架已上线但均未达阶段验收（见 `docs/HANDOFF_D145_20261126.md` §2.1）；D-146 后流因子最近 400 根覆盖率 OI 0.97 / 基差 0.47；线上 OOS E 门槛实为 +0.15R（放宽阶梯生效，注释写 0.20R），待观察 30–50 轮。 |
+| 1 | **VPS 主循环状态** | 运行中：2026-11-26 实测 `trading-agent` / `trading-tg-ceo` / `trading-alt-data.timer` 三服务 active，cycle 18062（06:30 恢复）。已合入至 D-148（本地 `794213c`+`a1a6c0e`；D-147 本地 `5bb77d5`，VPS `e6dcd86`/`9c2d247`）。 |
+| 2 | **`validated_count = 0` 与 D-147 观察** | validated=0；D-147 修正 DSR 口径（N=2500/簇 1246、V=2.537、SR0=5.59，旧口径 SR0=7.04），SR<3 仍过不了 DSR（功效限制）；deliver 逐笔一致、假设↔因子绑定、组合 OOS 收益已接入。待观察线上 30–50 轮 `[DSR-D147]` 行、假设状态流转与 validated 是否离开 0（见 `docs/HANDOFF_D148_20261126.md`）。 |
+| 2b | **D-148 测试外发事故** | 测试上下文中 `notify` 外发恒为 0（含 `high=True`）；relax_ladder 仍处 Level 6 终态（`was_terminal` 防重复通知），是否 operator unlock 重评待定。 |
 | 3 | **LLM 缓存与 Super-agent CEO–Worker 闭环** | KV 前缀缓存优化、短摘要短路、`self_improve` 跨轮历史上下文、Router 准入分流与 `ticket_store` 重试封顶已落地并离线全绿，待线上实跑观测节省比例。 |
 | 4 | **压力费差值（Q010 未闭合）** | `cost_sensitivity` `fee_mult=2.5`（4 bps）与真实 taker（5 bps）差 1 bps/边；属禁区常数，改动需独立评估基线迁移。 |
 | 5 | **本地旧历史凭据处置** | 本机旧分支历史曾含过期 `.pem` / `agent.env` 记录（已随 `main` orphan 分支从 GitHub 彻底剥离）；仍建议定期核查线上与三方 API Key 轮换状态。 |
 
-最后更新：2026-11-26（D-146）
+最后更新：2026-11-26（D-148）
