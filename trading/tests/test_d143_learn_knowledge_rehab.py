@@ -88,6 +88,8 @@ class _SandboxMixin:
             mock.patch.object(knowledge, "D_SIGNALS_CUSTOM", self.sigdir),
             mock.patch.object(knowledge, "FACTOR_EVAL_PATH", self.evo / "factor_eval.json"),
             mock.patch.object(sb, "signals_dir", return_value=str(self.sigdir)),
+            mock.patch.object(learn, "fetch_arxiv_quant_papers", return_value=[]),
+            mock.patch.object(learn, "_fetch_live_market_snapshot", return_value={}),
         ]
         for p in self._patches:
             p.start()

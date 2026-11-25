@@ -1154,7 +1154,10 @@ class TestD006PureStdlib(unittest.TestCase):
             #   同样按「引入即登记」补登。
             "tickets_adapters",
             # D-141：Telegram 董事会 <-> CEO 对话桥（纯标准库实现；非标准库导入仅既有第一方模块）。
-            "tg_ceo_bridge"}
+            "tg_ceo_bridge",
+            # D-145：假设注册表与多策略正交组合引擎（第一方纯标准库模块）。
+            "hypothesis_registry",
+            "portfolio_engine"}
 
     def _collect_imports(self):
         bad = []

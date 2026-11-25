@@ -585,7 +585,8 @@ class TestEvolveAndCeoWiring(unittest.TestCase, _SocketGuardMixin):
              mock.patch.object(llm, "chat_json", side_effect=fake_chat_json), \
              mock.patch.object(ceo_review, "REVIEW_FILE", str(self.evo / "ceo_review_latest.json")), \
              mock.patch.object(ceo_review, "HOTFIX_FILE", str(self.evo / "audit_hotfixes.json")), \
-             mock.patch.object(ceo_review, "ORDERS_FILE", str(self.evo / "ceo_orders.json")):
+             mock.patch.object(ceo_review, "ORDERS_FILE", str(self.evo / "ceo_orders.json")), \
+             mock.patch("learn.apply_ceo_procurement", lambda *a, **k: None):
             ceo_review.run_ceo_system_review(st, force=True, dry_run=True)
 
         self.assertEqual(len(captured), 1)
