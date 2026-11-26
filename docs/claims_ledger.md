@@ -2491,3 +2491,15 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：trading/tests/test_knowledge.py:499#19d1e323
 - **链**：719d465a8a59
+
+---
+
+### C-2026-11-26-09
+- **结论**：D-153 在 `trading/agent/nodes/strategy.py` 的 `_directed_hypothesis_specs` 改写候选逻辑（testing 续测优先），使 C-2026-09-30-07 的「全仓仅一处调用 `max_combos=8`」锚点（指纹 `074b53e2`，上次现址由 C-2026-11-26-07 登记）纯位移至第 3169 行；该行内容逐字未变（`combos = _synthesize_factor_combos(state, max_combos=8)`），全文件按 `max_combos=8` 的调用仍仅此一处，原结论成立；旧条目一字未改，按 D-119 登记现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（新锚点由 `check_claims.verified_anchor_map` 消费）；② 普查——已过（`strategy.py` 全文 grep `max_combos=8` 共 3 处，两处为注释，仅第 3169 行为调用）；③ 数据有效性——已过（写入前当场复算 sha1(line.strip())[:8]=074b53e2，assert 唯一命中）；④ 测试即规格——已过（链值由 `check_claims.chain_of` 计算，核查器复跑）。
+- **证据**：`check_claims.py` 报 C-2026-09-30-07 原锚点漂移（实际 8a06716e）；D-153 仅改动该调用行之前的定向假设函数，现址见锚点。
+- **反证搜索**：若 D-153 改动了 `_synthesize_factor_combos` 的调用方式或新增第二处调用，则结论不成立——grep 仅 1 处调用；再改码导致位移时按同规格追加。
+- **状态**：生效中
+- **锚点**：agent/nodes/strategy.py:3169#074b53e2
+- **链**：972c4d067887

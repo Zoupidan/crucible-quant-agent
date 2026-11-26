@@ -2790,6 +2790,8 @@ _HYPOTHESIS_FACTOR_MAP: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
     (("session", "open drift", "开盘", "intraday", "time-of-day"), ("session_open_drift", "funding_crowding")),
 )
 MAX_DIRECTED_SPECS_PER_CYCLE = 2
+# D-153：续测阈值，与 hypothesis_registry.record_trial_outcome(falsify_after=3) 默认一致
+DIRECTED_FALSIFY_AFTER = 3
 
 
 def _map_hypothesis_factors(hyp: Dict[str, Any]) -> List[str]:
@@ -2813,29 +2815,48 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
         return []
     try:
         import hypothesis_registry as _hr
-        cands = _hr.next_proposed(limit=10, path=registry_path)
+        proposed = _hr.next_proposed(limit=10, path=registry_path)
     except Exception as e:  # noqa: BLE001
         return _degrade("directed_hypothesis", e, "no_directed_specs", [])
     tfs = [t for t in ("1h", "15m", "4h") if t in CRYPTO_TFS] or list(CRYPTO_TFS)
     out: List[Dict[str, Any]] = []
-    # D-151：同因子集合已有 testing 假设 → 不再新开（ingest 时 factors 常为空，映射后才撞车）
+    # D-153：续测——testing 且 failures<阈值者优先（按 updated_cycle 从旧到新轮换），其后 proposed。
+    # D-151 _busy 只拦"另一条假设"占用同一因子集合，不拦假设自身续测。
     try:
-        _busy = {_hr.factor_set_of(e) for e in _hr.load_registry(path=registry_path)
-                 if e.get("status") == "testing"}
+        _testing = [e for e in _hr.load_registry(path=registry_path)
+                    if e.get("status") == "testing"]
     except Exception as e:  # noqa: BLE001
-        log.warning("directed_hypothesis: testing factor-set load failed: %s", e)
-        _busy = set()
-    for hyp in cands:
+        log.warning("directed_hypothesis: testing load failed: %s", e)
+        _testing = []
+    _busy: Dict[frozenset, str] = {}
+    for e in _testing:
+        _fs0 = _hr.factor_set_of(e)
+        if _fs0 and _fs0 not in _busy:
+            _busy[_fs0] = str(e.get("id") or "")
+    _thr = DIRECTED_FALSIFY_AFTER
+    retest = [e for e in _testing if int(e.get("failures") or 0) < _thr]
+    retest.sort(key=lambda e: (int(e.get("updated_cycle") or 0), str(e.get("id") or "")))
+    cands = [(e, True) for e in retest] + [(e, False) for e in proposed]
+    unmapped: List[str] = []
+    for hyp, is_retest in cands:
         if len(out) >= lim:
             break
-        facs = _map_hypothesis_factors(hyp)
+        hid = str(hyp.get("id") or "")
+        if is_retest:
+            facs = [str(f) for f in (hyp.get("factors") or []) if str(f) in _STRUCTURAL_BUILTIN_FACTORS]
+        else:
+            facs = _map_hypothesis_factors(hyp)
         if len(facs) < 2:
+            if not is_retest:
+                unmapped.append(hid)
             continue
         fa, fb = facs[0], facs[1]
         _fs = frozenset({fa.lower(), fb.lower()})
-        if _fs in _busy:
+        _owner = _busy.get(_fs)
+        if _owner is not None and _owner != hid:
             continue
-        _busy.add(_fs)
+        if _owner is None:
+            _busy[_fs] = hid
         prop = {
             "template": "factor_combo",
             "symbol": "BTCUSDT",
@@ -2871,6 +2892,10 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
             _hr.register_directed_spec(hyp.get("id"), cycle=cycle, path=registry_path)
         except Exception as e:  # noqa: BLE001
             log.warning("directed_hypothesis: register_directed_spec failed for %s: %s", hyp.get("id"), e)
+    if unmapped:
+        # D-153：瓶颈类 topic 无可映射结构因子；不硬套、不新增状态，保持 proposed
+        log.info("directed_hypothesis: cycle=%s %d 条 proposed 无可映射因子，保持 proposed 跳过: %s",
+                 cycle, len(unmapped), ",".join(unmapped[:10]))
     if out:
         log.info("directed_hypothesis: cycle=%s 生成 %d 条定向 spec", cycle, len(out))
     return out
