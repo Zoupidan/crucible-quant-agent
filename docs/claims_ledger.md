@@ -2564,3 +2564,15 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：agent/factor_miner.py:67#4f4cdb46，agent/graph.py:106#08cc2b74，agent/hypothesis_registry.py:828#2a331940，agent/hypothesis_registry.py:829#f13c2390，agent/hypothesis_registry.py:591#5b05bc25，agent/nodes/learn.py:869#b0a1a118
 - **链**：dfebaff8e53d
+
+---
+
+### C-2026-11-26-15
+- **结论**：D-154 修复（VPS 测试失败根因）在 `trading/agent/nodes/strategy.py` 的 `_directed_hypothesis_specs` 中让 `pick_factors_for` 改读 `registry_path` 指定的台账（插入 2 行），使 C-2026-09-30-07 的「全仓仅一处调用 `max_combos=8`」锚点（指纹 `074b53e2`，上次现址由 C-2026-11-26-13 登记）纯位移至第 3248 行；该行内容逐字未变，原结论成立；旧条目一字未改，按 D-119 登记现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（锚点仅由 `check_claims` 消费）；② 普查——已过（按指纹全文件搜索唯一命中第 3248 行，grep `max_combos=8)` 仅此一处调用）；③ 数据有效性——已过（写入前当场复算 sha1(line.strip())[:8] 并 assert 等于原指纹）；④ 测试即规格——已过（链值由 `check_claims.chain_of` 计算，核查器复跑）。
+- **证据**：`check_claims.py` 报 C-2026-09-30-07 原锚点 strategy.py:1968 漂移（实际 8a06716e）；现址行内容为 `combos = _synthesize_factor_combos(state, max_combos=8)`。
+- **反证搜索**：若本次改动新增第二处 `max_combos=8` 调用或改写该行，则需重新取证而非重锚——grep 与指纹复算均未见。
+- **状态**：生效中
+- **锚点**：agent/nodes/strategy.py:3248#074b53e2
+- **链**：7a2cffa07491

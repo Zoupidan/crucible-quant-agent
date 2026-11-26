@@ -2892,7 +2892,9 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
             if len(facs) < 2 and not (len(facs) == 1 and hyp.get("gate")):
                 # D-154c：确定性兜底——按机制关键词从主池挑（新入池/冷门优先）
                 try:
-                    _pick = _hr.pick_factors_for(hyp, exists_fn=_factor_exists)
+                    # 冷却/去重须读同一 registry_path（None=线上默认路径，行为不变）
+                    _pick = _hr.pick_factors_for(hyp, reg=_hr.load_registry(path=registry_path),
+                                                 exists_fn=_factor_exists)
                 except Exception as e:  # noqa: BLE001
                     log.warning("directed_hypothesis: pick_factors_for failed for %s: %s", hid, e)
                     _pick = []
