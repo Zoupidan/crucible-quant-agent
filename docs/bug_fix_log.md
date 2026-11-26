@@ -7227,3 +7227,15 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **提交**：本地 `2120480`。
 - **回滚点**：恢复 `/home/ubuntu/backup_d150_20261126/ceo_orders.json` 即恢复批准（同目录备份 `board_request.py`）。
 - **风险/未闭合**：阶梯仍处 level 5/6 终态标记；单标的 SR<3 难过 DSR，依赖簇级路径；是否 unlock 阶梯待线上数据。
+
+
+---
+
+## [2026-11-26] D-151 testing 假设 trials 恒 0（前置淘汰不记账 + ingest 不去重）
+
+- **现象/根因**：线上 16 条 testing 假设 trials 全 0。定向 spec（`[HYP-DIRECTED]`）都在终审前被淘汰，而 `sync_cycle` 只记终审结果；ingest 不去重，14/16 为 `funding_crowding`+`funding_momentum` 重复。
+- **修法**：[`hypothesis_registry.py`](../trading/agent/hypothesis_registry.py) `register_directed_spec` 将定向 spec 登记进 `hyp_directed_pending.json`；`sync_cycle` 中 `_settle_directed_pending` 对本轮未进终审的假设按 id 记一次前置失败（`record_trial_outcome` 新增 `match_factors=False`）；ingest 与定向生成（`nodes/strategy.py`）按因子集合去重；`trading/scripts/d151_dedupe_hypotheses.py` 清理存量。未改终审底线与禁区文件。
+- **验收**：`test_d151_hyp_prestage_reject.py`；VPS 去重后 archived 14 / proposed 5 / testing 2，重启后三服务 active、无 Traceback。
+- **提交**：本地 `d38164a`；VPS `623c895`。
+- **回滚点**：`backups/d151_20261126_083121`、`evolution/hypothesis_registry.json.bak_d151_20261126_083250`。
+- **风险/未闭合**：回测整体崩溃的一轮，定向 spec 也会被记一次前置失败；`funding_crowding`/`session_open_drift`/`btc_lead_lag` 的 RedVerifier 前视扫描报「源码不可定位」，持续降级。

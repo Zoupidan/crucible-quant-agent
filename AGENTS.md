@@ -105,7 +105,7 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 
 | # | 项 | 当前状态 |
 |---|---|---|
-| 1 | **VPS 主循环状态** | 运行中：2026-11-26 实测 `trading-agent` / `trading-tg-ceo` / `trading-alt-data.timer` 三服务 active，07:56 实测 cycle 18072、validated 0、无 Traceback。已合入至 D-150（本地 `2120480`/`46ee8b8`，VPS `0538684`）；D-149a `727f473`；D-149b 本地 `9c0a4ec`+`21cb18c`，VPS `f061fe6`。 |
+| 1 | **VPS 主循环状态** | 运行中：2026-11-26 实测 `trading-agent` / `trading-tg-ceo` / `trading-alt-data.timer` 三服务 active，07:56 实测 cycle 18072、validated 0、无 Traceback。已合入至 D-151（本地 `d38164a`，VPS `623c895`；D-151 去重后假设台账 archived 14 / proposed 5 / testing 2）；D-150 本地 `2120480`/`46ee8b8`，VPS `0538684`；D-149a `727f473`；D-149b 本地 `9c0a4ec`+`21cb18c`，VPS `f061fe6`。 |
 | 1b | **D-149 写因子通道与簇级证据** | `self_improve` 新增 `probe_cli()` 与沙箱 `write_signal`；`pooled_evidence.py` 作为 DSR/置换之外的额外晋升路径接入 `_final_gate`（日志 `[POOLED-D149]`）。06:32 起每轮 2 条定向假设 spec，假设台账 proposed 10 / testing 6。未闭合：`opencode_go` 下其他节点仍先试 CLI；沙箱内建函数少；高相关簇等权合并功效近 0；canary/positive_control 新路径未逐条断言；重跑成员耗算力。 |
 | 2 | **`validated_count = 0` 与 D-147 观察** | validated=0；D-147 修正 DSR 口径（N=2500/簇 1246、V=2.537、SR0=5.59，旧口径 SR0=7.04），SR<3 仍过不了 DSR（功效限制）；deliver 逐笔一致、假设↔因子绑定、组合 OOS 收益已接入。待观察线上 30–50 轮 `[DSR-D147]` 行、假设状态流转与 validated 是否离开 0（见 `docs/HANDOFF_D148_20261126.md`）。 |
 | 2b | **D-148 测试外发事故** | 测试上下文中 `notify` 外发恒为 0（含 `high=True`）；relax_ladder 仍处 level 5/6 终态标记（`was_terminal` 防重复通知）；D-150 已撤销董事会 `LADDER_5` 批准（`board_request.revoke`，线上 `is_approved(LADDER_5)=False`），关闭 p99 快照 DSR 旁路；是否 unlock 阶梯待线上数据。 |
@@ -113,4 +113,4 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 | 4 | **压力费差值（Q010 未闭合）** | `cost_sensitivity` `fee_mult=2.5`（4 bps）与真实 taker（5 bps）差 1 bps/边；属禁区常数，改动需独立评估基线迁移。 |
 | 5 | **本地旧历史凭据处置** | 本机旧分支历史曾含过期 `.pem` / `agent.env` 记录（已随 `main` orphan 分支从 GitHub 彻底剥离）；仍建议定期核查线上与三方 API Key 轮换状态。 |
 
-最后更新：2026-11-26（D-150）
+最后更新：2026-11-26（D-151）
