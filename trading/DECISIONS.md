@@ -5565,3 +5565,21 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 ① 扫描器只对 `for` 循环变量做污点分析，下标以参数传入辅助函数的写法识别不了；② 外部序列（funding、跨标的等）与 K 线的时间对齐不在扫描覆盖内；③ 上述两项需改 `signal_sandbox`，留待后续独立条目。
 ### 5. 回滚
 代码回退至 tag `d152-baseline`（`acf9642`）；VPS 恢复 `backups/d152` 后重启三服务。
+
+## 114. D-153（2026-11-26）— 定向假设续测：testing 假设每轮再出 spec（假设台账永远走不到 falsified/validated）
+
+**提交**：本地 `c3c9d1f`；VPS 待部署。
+**改动范围**：`trading/agent/nodes/strategy.py`（`_directed_hypothesis_specs`）、新测试 `trading/tests/test_d153_hyp_retest.py`、`docs/claims_ledger.md` 锚点续接（C-2026-11-26-09）。
+
+### 1. 裁定
+① **发现**：D-151/D-152 上线后线上取证，08:33 之后定向 spec 0 条、`hyp_directed_pending.json` 不存在、prestage 记账 0 次；台账 testing 2 条（trials 0）、proposed 5 条（瓶颈类 topic，factors 为空）。
+② **根因**：`_directed_hypothesis_specs` 只从 `next_proposed` 取候选；5 条 proposed 的瓶颈类 topic 匹配不上 `_HYPOTHESIS_FACTOR_MAP`，映射为空被跳过；2 条 testing 在 D-151 前已 `mark_testing`，不会再出 spec，且 D-151 的 `_busy` 去重把它们自己的因子集合也挡住。结果是 testing 假设永远等不到 3 次失败。
+③ **处置**：候选改为「testing 且 failures<3 优先（按 `updated_cycle` 从旧到新轮换），其后 proposed」；testing 假设直接用自身 factors，至少 2 个结构内建因子，否则跳过；每轮照旧 `register_directed_spec`；`_busy` 只拦另一条假设占用同一因子集合，不拦自身；总数仍受 `MAX_DIRECTED_SPECS_PER_CYCLE=2` 限制，不抬高 DSR 的 N。映射不了的 proposed 保持 proposed，一次性 `log.info` 说明「无可映射因子」（无现成不占名额状态，不新增状态值）。
+### 2. 验收
+`py -3.11 -m pytest -q tests/test_d153_hyp_retest.py tests/test_d151_hyp_prestage_reject.py tests/test_d145_p2p3_followup.py tests/test_d145_p3_portfolio_and_wiring.py tests/test_knowledge.py` → 44 passed；`py_compile` 通过；`scripts/check_claims.py` 退出码 0。上线：待部署。
+### 3. 明确不做
+不改终审底线、不动禁区文件（`hypothesis_registry.py`、`strategy.py` 均不在 `FORBIDDEN_FILES`），不新增假设状态值，不给瓶颈类 topic 硬套因子。
+### 4. 已知未闭合
+① 瓶颈类 proposed 仍无出口，需另行设计映射或归档机制；② D-151 遗留副作用仍在：回测整体崩溃的一轮也会记一次前置失败，续测后该副作用会更快推进 falsified。
+### 5. 回滚
+代码回退 `c3c9d1f`；台账无数据迁移，无需恢复文件。

@@ -7251,3 +7251,15 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **提交**：本地 `ee2698a` + `ef915c3`；VPS `a16a728`（线上 md5 `1cc7528f494bcaad3b046d246584b21f`，已 `guard.grant`）。
 - **回滚点**：tag `d152-baseline`=`acf9642`；VPS 备份 `backups/d152`。
 - **风险/未闭合**：扫描器只对 `for` 循环变量做污点分析，下标以参数传入的辅助函数识别不了；外部序列与 K 线的时间对齐覆盖不到；修扫描器需改 `signal_sandbox`，本次不做。
+
+
+---
+
+## [2026-11-26] D-153 testing 假设不再出定向 spec，台账永远走不到 falsified/validated
+
+- **现象/根因**：D-151/D-152 上线后 08:33 起定向 spec 0 条、prestage 记账 0 次。`_directed_hypothesis_specs` 只取 proposed；5 条瓶颈类 proposed 映射不到因子被跳过；2 条 testing 不会再出 spec，且被 D-151 `_busy` 去重挡住自身因子集合。
+- **修法**：[`strategy.py`](../trading/agent/nodes/strategy.py) 候选改为 testing（failures<3，按 `updated_cycle` 从旧到新轮换）优先、其后 proposed；testing 用自身 ≥2 个结构内建因子；`_busy` 只拦其他假设；名额仍 ≤2；无可映射因子的 proposed 保持原状并一次性打日志。未动禁区文件，未新增状态值。
+- **验收**：新测试 `test_d153_hyp_retest.py` 与 D-151/D-145/knowledge 共 44 passed；`check_claims.py` 退出码 0（锚点续接 C-2026-11-26-09）。
+- **提交**：本地 `c3c9d1f`；VPS 待部署。
+- **回滚点**：代码回退 `c3c9d1f`。
+- **风险/未闭合**：瓶颈类 proposed 仍无出口；回测整体崩溃的一轮也会记前置失败（D-151 遗留）。
