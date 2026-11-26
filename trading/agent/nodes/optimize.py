@@ -556,6 +556,11 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
     #    ⚠️ 代价是诚实的：族种类变多 ⇒ 试验总数上升 ⇒ DSR 及格线随之自涨
     #      （`derive_dsr_inputs` 从全局试验台账取 n_trials）。这**不是**可以通过
     #      门禁设计绕掉的成本，只能靠新族真的找到更好的结构来挣回。
+    # D-155a：定向假设候选在 optimize 各淘汰点只记账（stage=optimize），判据一字未动。
+    import directed_elim as _tl
+    for r in ok:
+        if r.get("template") not in factor_combo.MULTIFACTOR_TEMPLATES:
+            _tl.record_directed_elim(cyc, r, "optimize", "gate=non_multifactor", logger=log)
     ok = [r for r in ok if r.get("template") in factor_combo.MULTIFACTOR_TEMPLATES]
     for r in ok:
         r["net_expected_payoff"] = _net_expected_payoff(r)
@@ -578,6 +583,11 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         regime_eval.log_entry(_info, gate_pass=_gate_ok, logger=log)
         if _gate_ok:
             _gated.append(r)
+        else:
+            _tl.record_directed_elim(
+                cyc, r, "optimize",
+                "gate=entry_triple tpy_ok=%s e_pass=%s payoff_ok=%s" % (_tpy_ok, _e_pass, _payoff_ok),
+                logger=log)
     ok = _gated
     if not ok:
         return {"node": "optimize", "next": "control",
@@ -642,6 +652,27 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         fam_scores[fam] = _base * _penalty if fam_burned[fam] else _base
     _slots = FUNNEL.get("optimize_slots", 4)
     top_fams = sorted(fam_scores, key=fam_scores.get, reverse=True)[:_slots]
+    # D-155a：落选家族里的定向候选（slot 竞争淘汰）+ 入选家族的定向父 hyp_id 透传给变体
+    _fam_hyp: Dict[Tuple[str, str, str], str] = {}
+    _top_set = set(top_fams)
+    for fam, rs in families.items():
+        _fbest = max(rs, key=lambda x: x["_fitness"])
+        for r in rs:
+            hid = _tl.directed_hyp_id(r)
+            if not hid:
+                continue
+            if fam not in _top_set:
+                _tl.record_directed_elim(
+                    cyc, r, "optimize",
+                    "gate=slot rank_score=%.4f slots=%s" % (fam_scores.get(fam, 0.0), _slots),
+                    logger=log)
+            elif r is _fbest:
+                _fam_hyp[fam] = hid
+            else:
+                _tl.record_directed_elim(
+                    cyc, r, "optimize",
+                    "gate=family_best_only fitness=%.4f best_fitness=%.4f"
+                    % (r["_fitness"], _fbest["_fitness"]), logger=log)
 
     # ── 漏斗台账（stage=optimize）：让"新颖度偏好是否真的改变了打磨对象"可直读 ──
     # 只追加、失败不阻塞（与 challenge 的台账同一文件、同一格式）。
@@ -687,7 +718,9 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
                 "symbol": sym,
                 "tf": tf,
                 "params": clean_p,
-                "rationale": f"因子置信域优化@{sym}@{tf}",
+                # D-155a：定向父候选的标签透传给变体，下游 optimize/control 淘汰点才能按 hyp_id 记账
+                "rationale": ((f"[HYP-DIRECTED] {_fam_hyp[fam]}: " if fam in _fam_hyp else "")
+                              + f"因子置信域优化@{sym}@{tf}"),
             })
             lineage.append((tpl, sym, tf))
 
@@ -726,11 +759,17 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
         if r.get("template") not in factor_combo.MULTIFACTOR_TEMPLATES:
             continue
         if float(r.get("trades_per_year") or 0.0) < _tpy_gate:
+            _tl.record_directed_elim(cyc, r, "optimize",
+                                     "gate=variant_tpy tpy_gate=%s" % _tpy_gate, logger=log)
             continue
         r["net_expected_payoff"] = _net_expected_payoff(r)
         if float(r.get("net_expected_payoff") or 0.0) < _e_gate_now:
+            _tl.record_directed_elim(cyc, r, "optimize",
+                                     "gate=variant_e e_gate=%s" % _e_gate_now, logger=log)
             continue
         if not _passes_payoff_floor(r):
+            _tl.record_directed_elim(cyc, r, "optimize",
+                                     "gate=variant_payoff p_floor=%s" % P_FLOOR, logger=log)
             continue
         f = population.fitness(r)
         lk = (r["template"], r.get("symbol", "BTCUSDT"), r.get("tf", "15m"))
@@ -790,6 +829,10 @@ def run(state: Dict[str, Any], ctx: str) -> Dict[str, Any]:
             stable_optimized.append(o)
 
     optimized = stable_optimized[:10]
+    # D-155a：择优截断（top-10）之外的定向候选记账；截断判据未动
+    for o in stable_optimized[10:]:
+        _tl.record_directed_elim(cyc, o, "optimize",
+                                 "gate=top10_truncate fitness=%s" % o.get("fitness"), logger=log)
     write_json_atomic(outdir / "optimized.json", optimized)
     if is_cap is not None:
         # 观测面（不拦截）：本轮 IS 夏普多重检验上限 + 有多少候选落在上限之上。

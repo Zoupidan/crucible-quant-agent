@@ -5635,3 +5635,50 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 
 ### 5. 未改的禁区
 `worker_pipeline.py`（worker 假设生成入口）未动，factors 在下游 `ingest_from_sources` 补齐。
+
+## 117. D-155a（2026-11-26）— 定向假设在 optimize/control/worker_pipeline 被淘汰时补记丢弃门；Worker 推理档分层
+
+- **现象**：D-154 上线后最新两条证伪均为 `prestage:unknown_gate`。`_prestage_detail` 只在 discards 里按 `hyp_id` 或 spec key 命中；challenge 之外的淘汰点（optimize、control、worker_pipeline）从不记 discard，且 optimize 变体的 rationale 被改写为 `因子置信域优化@…`，丢失 `[HYP-DIRECTED]` 标签。
+- **决定**：
+  1. 新增 `agent/directed_elim.py`：`directed_hyp_id`（与 `hypothesis_registry` 同一正则，内联避免节点层反向依赖）、`record_discard`（与 `trials_ledger.record_discard` 同文件同行格式，额外带 `hyp_id` 字段）、`record_directed_elim(cycle, cand, stage, detail)`：仅对定向候选写一行 `[HYP-DIRECTED-ELIM]` 日志 + discard（带 sharpe/E/trades/tpy）。`trials_ledger.py` **未改**（其 868 行守卫与 20+ 行位锚点不允许中间插行）。
+  2. 淘汰点普查与补记（**判据一字未动，只在既有 `continue`/截断/判定之后记账**）：
+     - optimize：非多因子族过滤、入口三重门（TPY/E/Payoff）、家族 slot 竞争（`optimize_slots`）、家族内只取最强成员、变体落库门（TPY/E/Payoff）、`stable_optimized[:10]` 截断；入选家族最强成员若为定向候选，其 `[HYP-DIRECTED] hyp_xxx:` 前缀透传给变体 rationale（仅文本，不参与任何判据）。去重（`seen`）只合并同参变体，不淘汰假设，不记。
+     - control：非多因子族过滤、`opt[:8]` 截断、verdict ≠ pass（overfit/insufficient）。
+     - worker_pipeline：RedVerifier 前视否决、加固失败、加固后复检前视否决。
+  3. `hypothesis_registry._prestage_detail` 只读核对：`_PRESTAGE_GATES` 已含 optimize/control/worker_pipeline，`_hit` 先按 `r["hyp_id"]` 命中 ⇒ 新行可被读到（测试 `test_prestage_detail_reads_new_stages`）。未改 hypothesis_registry。
+  4. `config.ROLE_REASONING_EFFORT` 新增 `alpha_miner`、`combo_architect`（medium，env `REASONING_EFFORT_ALPHA_MINER/COMBO_ARCHITECT`）；`worker_pipeline._call_worker` 按 `_WORKER_ROLE_KEY` 取档，其余 Worker 走 `worker`（low）。分层原则：代码生成/研究=high，组合/挖掘=medium，摘要/路由=low。现有键核对：worker/light/search=low（摘要/路由/检索）、supervisor/challenger/compliance=high、council/ceo_review=xhigh、factor_miner 由其模块 `llm_effort()` 自管（不在本表，未动），未发现与分层明显不符的项，未调整。
+- **未改**：strategy.py、hypothesis_registry.py、factor_miner.py、learn.py、graph.py、challenge.py；任何门槛常数。
+- **双锚**：optimize.py / control.py / worker_pipeline.py 的 md5 已更新于 `test_knowledge.py`；config.py 不在 D-006 锚内（仍是禁区，需 guard.grant）。git 侧须提交后才绿。
+
+
+## 118. D-155c（2026-11-26）— DSR 的 V 去估计噪声并按候选样本长度匹配；B1 OOS 赔率 fail-closed；B3 锁定集已测过改为跳过
+
+**根因**：D-147 的 V 是台账各试验**观测**年化夏普的分层 MAD 方差。观测 SR = 真实 SR + 估计误差，Var(观测) = 真实离散度 + E[σᵢ²]。台账 50% 是 0.24–0.54 年短样本（years 分位 10/25/50/75/90% = 0.27/0.36/0.54/1.62/3.25），σᵢ² ≈ 1/years ⇒ V≈2.41 中约 1.95 是抽样噪声；再用同一个 V 卡 1.62/3.25 年候选，口径不匹配（短样本把 SR0 抬到 5.48）。
+
+**证据**（线上 `evolution/trials_ledger.jsonl`，2026-11-26 拉取，只读）：按年限分组观测 V / 平均噪声：<0.6 年 4.61/3.08，0.6–2 年 1.86/0.73，≥2 年 0.42/0.31——观测方差随样本变短单调放大，与噪声项同步。
+
+**修法**（`agent/dsr_effective.py`，N 口径不变）：
+1. σᵢ² = (1 + 0.5·SRᵢ²/365.25)/yearsᵢ —— Lo(2002)/Mertens 渐近方差，与 `backtest_lib.deflated_sharpe_ratio` 同单位（日频，sr_p=SR/√365.25，T=years·365.25）；直接把年化 SR 代入 (1+0.5SR²)/T 会错 365 倍。
+2. (template, tf) 层内 V_s = max(0, MAD²_s − mean_s σᵢ²)，按层样本加权 ⇒ V_true；0.5/yt 噪声地板在 denoised 下撤销（去噪后再按短样本噪声加地板等于把噪声加回去）。
+3. **匹配候选样本长度**（evolve_gate 调用点 1 行）：V_eff = max(V_true + σ²_null(候选 years), 0.5)。理由：V[SR_n] 本是试验**估计**夏普的离散度，等价于"N 个与候选同长的试验"的 E[max]。不加回时回放空策略 best-of-2750（0.54 年）假阳性 14%，不合格；加回后 0%。可选 `DSR_V_MATCH=on`：V_true 改用 years ≥ 0.8×候选 且同 tf 的子集（样本 < DSR_LEDGER_MIN_SAMPLE 则回退全量）。
+4. 地板 0.5（`DSR_VAR_DENOISED_FLOOR`）：= 修复前硬编码值且是 `assert_dsr_inputs_ok` 的 fail-loud 下限，不放松护栏。
+
+**回放**（N=2750，skew=0/kurt=3）：
+| 量 | legacy（D-147） | denoised（D-155c） |
+|---|---|---|
+| V（全量台账 57,118 行 / 11 层） | 2.4081（MAD² 2.4081，0.5/yt=0.926） | V_true=0.7236（层内平均 Lo 噪声 1.950 已扣除） |
+| 候选 0.24 年：V_eff / SR0（N=2750） | 2.4081 / 5.48 | 4.890 / 7.81 |
+| 候选 0.54 年 | 2.4081 / 5.48 | 2.576 / 5.67 |
+| 候选 1.62 年 | 2.4081 / 5.48 | 1.341 / 4.09 |
+| 候选 3.25 年 | 2.4081 / 5.48 | 1.031 / 3.59 |
+| 真实 SR=1/2/3，1.62 年，通过率 | 0/0/0 | 0/0/0 |
+| 真实 SR=1/2/3，3.25 年，通过率 | 0/0/0 | 0/0/0.002 |
+| 历史 DSR 拒绝（14 天 264 条，全部唯一 key） | 264 拒 | 转通过 0 |
+| 空策略 best-of-2750 假阳性（0.24/0.54/1.62/3.25 年） | 2.7%/0/0/0 | 0/0/0/0 |
+
+结论：denoised 对 ≥1.62 年候选 SR0 从 5.48 降到 4.09/3.59（更贴近真实口径），对短样本反而更严（0.24 年 7.81）；历史 264 条 DSR 拒绝中无一转通过（最接近者 LINKUSDT 5m sr=4.08、1.62 年 p=0.50；years 为按 symbol×tf 台账中位重建，DSR 行原无 years 字段）——功效限制仍在（真实 SR=3 也几乎过不了），本次是**纠正测量口径**，不是降门槛。其余各门：这些候选已在 DSR 处被拒，OOS E/置换/CPCV/底线 未在同一次终审中评估，回放无从给出。
+
+**B1**：`evolve_gate` OOS 期望门在 `oos_trades>=5` 且 `oos_payoff_ratio` 缺失时判 UNKNOWN、拒绝并打 `[OOS-E] 判定=UNKNOWN`，不再回退全样本 `payoff_ratio`。
+**B3**：精确 key / 同参 / 近邻预算用尽 ⇒ `_locked_skip`：不写 rejected_at_gate、不计 template_breaker、不记台账丢弃，`state.locked_skip_count`+1，打 `[LOCKED-SKIP]`；判据本身不变。`evolve.py` 调用点需按 `evolve_gate.is_locked_skip(why)` 跳过 tested_count/拒绝统计——**evolve.py 不在本次写入范围，未改**，见交付遗留。**（2026-11-26 补：B3 已完成——`evolve.py` 在 `_final_gate` 后 `if not info and is_locked_skip(why): continue`，不计 tested_count、不进 rejected/structure_reject、不做因子扣分；其他判据未动；`test_d155c_dsr_denoise.test_b3_evolve_locked_skip_not_counted` 锁定。）**
+**审计行**：`[DSR]` 行追加 `t_samples= years= V_mode=`。
+**开关/回退**：`DSR_V_MODE=legacy` ⇒ D-147 逐字节行为（diag 不新增键、返回值与 `[DSR-D147]` 行不变，matched_var 原值返回）；默认 `denoised`。

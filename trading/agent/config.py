@@ -327,6 +327,10 @@ PROVIDER_PROFILES = {
 #   xhigh  —— council（CEO 闭门会议三席辩论）与 ceo_review：全系统推理代价最高的决策点。
 ROLE_REASONING_EFFORT = {
     "worker": os.environ.get("REASONING_EFFORT_WORKER", "low"),
+    # D-155a：档位分层（用户裁定）——代码生成/研究=high，组合/挖掘=medium，摘要/路由=low。
+    #   worker_pipeline 的 AlphaMiner（因子挖掘）与 ComboArchitect（组合架构）独立成键。
+    "alpha_miner": os.environ.get("REASONING_EFFORT_ALPHA_MINER", "medium"),
+    "combo_architect": os.environ.get("REASONING_EFFORT_COMBO_ARCHITECT", "medium"),
     "light": os.environ.get("REASONING_EFFORT_LIGHT", "low"),
     "search": os.environ.get("REASONING_EFFORT_SEARCH", "low"),
     "supervisor": os.environ.get("REASONING_EFFORT_SUPERVISOR", "high"),
@@ -679,7 +683,7 @@ MIN_BARS_PER_TF = {"1m": 50000, "5m": 20000, "15m": 8000, "1h": 2000, "4h": 600,
 # 取值与历史 MAX_ROWS_PER_SHARD 一致（100_000）⇒ 对搜索段行为零改变；
 # 1h/4h 的全量行数（43,830 / 10,957）本就低于该上限，行为完全不变。
 # 调整本表 = 调整"每个周期看多少历史"，属**治理参数**（须同步评估 TPY 门禁
-# min_trades_per_year=120 与统计充分性），不是工程细节。
+# min_trades_per_year=52（R3 2026-11-18 由 120 下调）与统计充分性），不是工程细节。
 #
 # ★2026-09-18 补充判据（宪法 D-052）：窗口不是"统一行数"，而是
 #     window_rows(tf) = max(该周期 1 年行数, 100_000)
@@ -771,7 +775,7 @@ PERM_K = 200                 # 置换检验次数
 PERM_BLOCK = 20              # 分块长度
 # ---- 养蛊+收紧漏斗（D-003）：相对竞争与收紧参数，不是筛选门槛 ----
 # 固定门槛废则（2026-09-06 法证审计修订）：盈亏比/胜率等**风格类**固定门槛维持废除，
-# 候选按相对适应度排名生存；但宪法**底线类**硬门禁不可豁免——D-001 年化频次地板(120)、
+# 候选按相对适应度排名生存；但宪法**底线类**硬门禁不可豁免——D-001 底线（与 objective_floor 一致：payoff≥1.50 / ≥52 笔/年 / 持仓≤7 天）、
 # D-028 Tier1 准入、D-016 风控红线（详见 VALIDATE_RULE 与 evolve._final_gate）。
 # 下列只是"机制旋钮"：保持率随世代收紧、有限验证/优化槽位。
 FUNNEL = {
@@ -817,7 +821,7 @@ FUNNEL = {
     "region_max_visits": int(os.environ.get("REGION_MAX_VISITS", "3")),
 }
 TARGET_TPY = 250.0              # 换手软偏好（约1~1.5天一单，250单/年）：鼓励敏捷高换手的机制旋钮；
-                                # 下方 VALIDATE_RULE["min_trades_per_year"]=120 才是 D-001/D-028 硬地板（一票否决）
+                                # 下方 VALIDATE_RULE["min_trades_per_year"]=52 才是 D-001/D-028 硬地板（一票否决；R3 2026-11-18 由 120 下调）
 
 # ---- 方案 B 进化多样性与防塌缩配置 (D-009) ----
 DIVERSITY_CONFIG = {
@@ -864,7 +868,8 @@ LEVERAGE_CONFIG = {
 
 # 验证门 v5（交易者口径：日内 + 约3天一单换手 + 高盈亏比 + 胜率；无回撤上限）
 # 废则修订（2026-09-06 法证审计，对齐 D-001/D-028）：风格类固定门槛（profit_factor/win_rate）
-# 维持废除为存档参考；**年化频次 min_trades_per_year=120 为 D-001/D-028 绝对硬门禁**（一票否决，
+# 维持废除为存档参考；**年化频次 min_trades_per_year=52 为 D-001/D-028 绝对硬门禁**（R3 2026-11-18 由 120 下调；
+# 与 objective_floor 一致：payoff≥1.50 / ≥52 笔/年 / 持仓≤7 天；一票否决，
 # 由 evolve._final_gate 物理执法），不再是软偏好。保留的统计安全轨：OOS保持、置换检验、
 # 时间外推、锁定集——它们属于"数据真实可信"底线。
 # v5 修订（2026-09-12 DEF-1/DEF-2，董事会工单）：① 新增 D-001 非对称盈亏比硬地板

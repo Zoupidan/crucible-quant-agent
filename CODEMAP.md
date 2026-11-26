@@ -85,7 +85,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | `population.py` | 864 | 生态位种群管理、在位保护、超龄僵尸驱逐（D-138 R2）与日落淘汰 | **是** |
 | `rotation.py` | 292 | 横截面动量轮动引擎与多币种序列对齐 | 否 |
 | `worker.py` | 427 | 回测子进程 Worker（数据集分片隔离执行，防止单轮内存膨胀） | 否 |
-| `worker_pipeline.py` | 943 | 4-Worker 敏捷假设中台流水线（创意生成 + 确定性精算/红队前视硬检；D-152 `_builtin_factor_trees` 对内建结构因子做 AST 前视扫描） | **是** |
+| `worker_pipeline.py` | 943 | 4-Worker 敏捷假设中台流水线（创意生成 + 确定性精算/红队前视硬检；D-152 `_builtin_factor_trees` 对内建结构因子做 AST 前视扫描；D-155a 红队否决记 `stage=worker_pipeline`、Step1/2 推理档 medium） | **是** |
 
 ### 3.2 验证门禁、基准对比与研究工具（`trading/agent/`）
 
@@ -93,9 +93,10 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 |---|---|---|---|
 | `objective_floor.py` | 158 | 董事会三条不可放宽底线：F1 非对称盈亏比 ≥1.50 / F2 年换手 ≥52 / F3 周内持仓 ≤7d | 否 |
 | `regime_eval.py` | 948 | 行情状态（Regime）条件内期望与样本充分性侧车计算 | 否 |
-| `dsr_effective.py` | 200 | D-147 DSR 有效 N（去标的唯一结构簇数，下限 2500）与分层 V（(template,tf) 层内去均值 MAD，下限 max(0.5/years,0.5)），`[DSR-D147]` 新旧口径并列日志 | 否 |
+| `dsr_effective.py` | 200 | D-147 DSR 有效 N（去标的唯一结构簇数，下限 2500）与分层 V（(template,tf) 层内去均值 MAD，下限 max(0.5/years,0.5)），`[DSR-D147]` 新旧口径并列日志；D-155c 起默认 `DSR_V_MODE=denoised`：层内 MAD² 减 Lo 估计噪声、按候选 years 加回噪声（`matched_var`），legacy 一键回退 | 否 |
 | `pooled_evidence.py` | 143 | D-149b 簇级证据合并：同 `structure_key` 全部成员过六项底线后等权合并日收益，按 D-147 N/V 算 DSR + 统一分块循环置换（0.02），作为 `_final_gate` 额外晋升路径，`[POOLED-D149]` 日志 | 否 |
-| `trials_ledger.py` | 868 | Welford 在线试验台账、`var_trials` 实测估算、日聚合与 DSR 统计输入；D-154 每行带 `hyp_id`/`rationale` | 否 |
+| `trials_ledger.py` | 868 | Welford 在线试验台账、`var_trials` 实测估算、日聚合与 DSR 统计输入；D-154 每行带 `hyp_id`/`rationale`；D-155a `record_directed_elim` 为定向候选记 stage 丢弃（带 hyp_id） | 否 |
+| `directed_elim.py` | 72 | D-155a 定向假设候选在 optimize/control/worker_pipeline 被淘汰时记 `[HYP-DIRECTED-ELIM]` + 带 `hyp_id` 的 discard（同 trials_ledger discards 文件/格式） | 否 |
 | `combo_structure.py` | 467 | 因子组合结构合规扫描、去重与结构可信度先验 | 否 |
 | `lifespan_window.py` | 276 | D-056 策略寿命/频次映射诊断窗口单一真源 | 否 |
 | `template_breaker.py` | 241 | 失效模板家族运行期机械熔断与冷却管理 | 否 |
@@ -143,8 +144,8 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | `backtest.py` | 494 | 拉起隔离 `worker.py` 子进程并发回测并落盘指标与 `regime_eval` 侧车 | 否 |
 | `analyze.py` | 729 | 归因分析本轮样本表现、更新 `lessons.json` 与短摘要短路检测 | 否 |
 | `challenge.py` | 653 | 对胜出候选执行进出场假设反问、结构扫描及条件内前置门检；D-154 `[HYP-DIRECTED-ELIM]` + `record_discard` | 否 |
-| `optimize.py` | 845 | 权重二次微调、ATR 自适应出场原型比较与 ±15% 参数孤岛稳健性检验 | **是** |
-| `control.py` | 149 | 参数邻域平滑对照组验证（证伪刀锋式过拟合） | **是** |
+| `optimize.py` | 845 | 权重二次微调、ATR 自适应出场原型比较与 ±15% 参数孤岛稳健性检验；D-155a 各淘汰点记 `stage=optimize` | **是** |
+| `control.py` | 149 | 参数邻域平滑对照组验证（证伪刀锋式过拟合）；D-155a 非 pass/截断记 `stage=control` | **是** |
 | `evolve.py` | 629 | 种群管理主入口（串联裁决/终审/种群刷新/在位升级） | **是** |
 | `evolve_gate.py` | 1323 | 终审一票否决流水线（D-138 TPY≥52、F1/F2/F3 底线、OOS/IS 期望、DSR、置换、WF、CPCV、成本压力、锁定集） | **是** |
 | `evolve_pop.py` | 666 | 种群排名竞争、生态位替换、超时负 OOS 僵尸驱逐（D-138 R2）与日落退役 | **是** |

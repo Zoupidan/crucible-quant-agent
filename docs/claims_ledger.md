@@ -2576,3 +2576,63 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：agent/nodes/strategy.py:3248#074b53e2
 - **链**：7a2cffa07491
+
+---
+
+### C-2026-11-26-16
+- **结论**：D-155a 本地完成、待部署：定向假设候选（rationale 含 `[HYP-DIRECTED] hyp_xxx`）在 optimize（非多因子族/入口三重门/slot/家族择一/变体门/top10 截断）、control（非多因子族/top8 截断/verdict≠pass）、worker_pipeline（前视否决/加固失败/复检否决）被淘汰时，经新模块 `directed_elim.record_directed_elim`（trials_ledger.py 未改）写 `[HYP-DIRECTED-ELIM]` 日志与带 `hyp_id` 字段的 discard（stage 分别为 optimize/control/worker_pipeline），所有淘汰判据未改；`_prestage_detail` 按 `hyp_id` 命中并解析出对应 gate。AlphaMiner/ComboArchitect 推理档取 `role_effort("alpha_miner"/"combo_architect")`=medium，其余 Worker 仍 low。线上效果未观测。
+- **类型**：事实
+- **四关**：① 消费方——已过（discards 由 `hypothesis_registry._prestage_detail` 消费，`_hit` 先比 `hyp_id`；`role_effort` 由 `worker_pipeline._call_worker` 消费）；② 普查——已过（逐行审读 optimize.run / control.run / worker_pipeline._step_red_verify 的全部 continue/截断/判定点；`seen` 去重只合并同参变体，不淘汰假设）；③ 数据有效性——已过（锚点指纹当场以 `line_fp` 复算）；④ 测试即规格——已过（`tests/test_d155a_directed_elim_stages.py` 9 例 + 全量 unittest）。
+- **证据**：`cd trading && py -3.11 -m unittest tests/test_d155a_directed_elim_stages.py -q` → OK（9）；全量见交付。
+- **反证搜索**：若线上定向候选在 strategy/graph 层（本次未改）就被丢弃，则 prestage 仍会记 unknown_gate——需以线上 discards 中 `stage∈{optimize,control,worker_pipeline}` 行是否出现来核实。
+- **状态**：生效中
+- **锚点**：agent/directed_elim.py:58#0b645715，agent/config.py:332#eaeb168e，agent/worker_pipeline.py:93#c1306a60，agent/nodes/optimize.py:667#0898e2e8，agent/nodes/control.py:156#3f025e9a
+- **链**：edf5aaa0ac3f
+
+---
+
+### C-2026-11-26-17
+- **结论**：D-155a 在 `config.py`（`ROLE_REASONING_EFFORT` 新增 2 键及注释）与 `tests/test_knowledge.py`（D-006 md5 锚旁新增注释行）插入行，使 C-2026-09-30-27、C-2026-09-30-44、C-2026-10-01-45、C-2026-10-01-50、C-2026-10-17-59、C-2026-10-17-60 的锚点纯位移；各锚点行内容逐字未变（指纹原样命中），原结论成立；旧条目一字未改，按 D-119 登记现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（锚点仅由 `check_claims` 消费）；② 普查——已过（按指纹全文件搜索，取离原行号最近的命中为现址）；③ 数据有效性——已过（指纹当场以 `sha1(line.strip())[:8]` 复算）；④ 测试即规格——已过（核查器复跑）。
+- **证据**：`check_claims.py` 报上述条目锚点漂移；按原指纹在现文件中重新定位 10 处。
+- **反证搜索**：若某行内容被改写（指纹不再命中）则需重新取证而非重锚——本次全部原样命中。
+- **状态**：生效中
+- **锚点**：trading/agent/config.py:570#76ba6718，trading/agent/config.py:565#be11eeac，trading/agent/config.py:602#25498ee4，agent/config.py:597#5a6fa7ed，agent/config.py:693#12aa2701，agent/config.py:668#4e12d039，trading/tests/test_knowledge.py:506#19d1e323，agent/config.py:372#5fb2e7c4，agent/config.py:336#8a83f1af，agent/config.py:423#d870411f
+- **链**：abd7ec59a0fe
+
+---
+
+### C-2026-11-26-18
+- **结论**：D-155c 本地完成、待部署：DSR 的 V 在默认 `DSR_V_MODE=denoised` 下为 (template,tf) 层内 MAD² 减去 Lo/Mertens 估计噪声 (1+0.5·SR²/365.25)/years，再按候选 years 加回 σ²_null 并下限 0.5；legacy 下与 D-147 行为逐字节相同。线上台账回放：V_true=0.7236，legacy V=2.4081；1.62/3.25 年候选 SR0=4.09/3.59（legacy 5.48）；14 天 264 条 DSR 拒绝转通过 0；空策略 best-of-2750 假阳性 0（≤5%）。B1：OOS 赔率缺失 fail-closed；B3：锁定集已测过走 `_locked_skip`；`[DSR]` 行加 t_samples/years/V_mode。
+- **类型**：事实
+- **四关**：① 消费方——已过（`dsr_effective.apply` 由 `trials_ledger.derive_dsr_inputs` 消费，`matched_var` 由 `evolve_gate._final_gate` DSR 门消费）；② 普查——已过（`oos_payoff_ratio` 回退写法全仓 grep，门禁内仅 evolve_gate 一处，另一处属排序非门禁未改）；③ 数据有效性——已过（台账 57,118 行全部 is_trial，DSR 日志 426 行/拒绝 264 行来自线上 journalctl 14 天）；④ 测试即规格——已过（`tests/test_d155c_dsr_denoise.py` 8 例 + 全量）。
+- **证据**：`py -3.11 -m unittest tests/test_d155c_dsr_denoise.py` → OK(8)；全量 1830 例仅 D-006 双锚 1 例红（预期，负责人更新）。
+- **反证搜索**：若候选缺 years，matched_var 原值返回（V_true 地板）——候选结果恒带 years（backtest_lib 输出）。
+- **状态**：生效中
+- **锚点**：trading/agent/dsr_effective.py:289#815aeb01，trading/agent/dsr_effective.py:301#e7157f8e，trading/agent/nodes/evolve_gate.py:901#ef693ae7，trading/agent/nodes/evolve_gate.py:89#5238585a，trading/agent/nodes/evolve_gate.py:1131#686c6ea1
+- **链**：0ef87e50f1b0
+
+---
+
+### C-2026-11-26-19
+- **结论**：D-155c 在 `evolve_gate.py` 插入行，使 C-2026-09-30-16、C-2026-09-30-26、C-2026-09-30-44、C-2026-10-01-45、C-2026-11-03-06 的锚点纯位移；各锚点行内容逐字未变（指纹原样命中），原结论成立；旧条目一字未改，按 D-119 登记现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（锚点仅由 `check_claims` 消费）；② 普查——已过（按指纹全文件搜索，唯一命中）；③ 数据有效性——已过（指纹当场以 `sha1(line.strip())[:8]` 复算）；④ 测试即规格——已过（核查器复跑）。
+- **证据**：`check_claims.py` 报上述条目锚点漂移；按原指纹在现文件中重新定位 4 行。
+- **反证搜索**：若某行内容被改写则需重新取证——本次全部原样命中。
+- **状态**：生效中
+- **锚点**：agent/nodes/evolve_gate.py:1107#cc1c5b29，trading/agent/nodes/evolve_gate.py:1099#2650d218，agent/nodes/evolve_gate.py:154#c12ecde9，trading/agent/nodes/evolve_gate.py:1022#4a595704
+- **链**：94314ad600a2
+
+---
+
+### C-2026-11-26-20
+- **结论**：D-155c B3 在 `evolve.py`（导入 `is_locked_skip` + `_final_gate` 后锁定集跳过分支）与 `tests/test_knowledge.py`（evolve.py D-006 锚旁 2 行注释）插入行，使 C-2026-09-30-24、C-2026-09-30-27、C-2026-10-01-50 的锚点纯位移；各锚点行内容逐字未变（指纹原样命中），原结论成立；旧条目一字未改，按 D-119 登记现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（锚点仅由 `check_claims` 消费）；② 普查——已过（按指纹全文件搜索，唯一命中）；③ 数据有效性——已过（指纹当场以 `sha1(line.strip())[:8]` 复算）；④ 测试即规格——已过（核查器复跑）。
+- **证据**：`check_claims.py` 报上述条目锚点漂移；按原指纹在现文件中重新定位 3 行：`1aa126af→evolve.py:139`、`cfe1df6b→evolve.py:543`、`19d1e323→test_knowledge.py:508`。
+- **反证搜索**：若某行内容被改写则需重新取证——本次全部原样命中。
+- **状态**：生效中
+- **锚点**：agent/nodes/evolve.py:139#1aa126af，trading/agent/nodes/evolve.py:543#cfe1df6b，trading/tests/test_knowledge.py:508#19d1e323
+- **链**：71fd2730e40b

@@ -60,6 +60,7 @@ from evolve_gate import (  # noqa: F401  —— facade 重导出，契约保持
     _red_flag_gate,
     _factor_code_audit,
     _factor_source_digest,
+    is_locked_skip,
 )
 from evolve_pop import (  # noqa: F401  —— facade 重导出，契约保持
     _reject_penalty,
@@ -230,6 +231,10 @@ def run(state, ctx):
         # 旧实现节点级重试（_final_gate 内部 fail-loud 异常炸到节点层）会重复计数，
         # 推高 DSR 的 N 与 p_threshold 收紧速度，污染多重检验会计
         info, why = _final_gate(state, c)
+        # D-155c B3：锁定集已测过 ⇒ 跳过（非拒绝）。不计 tested_count、不进 rejected /
+        # structure_reject、不做因子扣分（evolve_gate._locked_skip 已计 locked_skip_count）。
+        if not info and is_locked_skip(why):
+            continue
         state["tested_count"] = state.get("tested_count", 0) + 1
         key = population.key_of(spec)
         if not info:

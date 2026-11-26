@@ -47,6 +47,10 @@ import params
 import population
 import factor_combo
 from worker import execute
+import logging
+import directed_elim as _tl
+
+log = logging.getLogger("control")
 
 MULTIFACTOR_TEMPLATES = factor_combo.MULTIFACTOR_TEMPLATES
 
@@ -87,6 +91,9 @@ def run(state, ctx):
     # 不进入对照回测，防止单因子变体经参数孤岛对照通道复活。
     # D-091：判据从族名相等放宽到族集合；**对照协议（±15% 扰动 / Sharpe 衰减阈值）
     # 一字未动** ⇒ 新族受的是同一套对照。
+    for c in opt:
+        if c.get("template") not in MULTIFACTOR_TEMPLATES:
+            _tl.record_directed_elim(cyc, c, "control", "gate=non_multifactor", logger=log)
     opt = [c for c in opt if c.get("template") in MULTIFACTOR_TEMPLATES]
     if not opt:
         return {"node": "control", "next": "evolve",
@@ -100,6 +107,10 @@ def run(state, ctx):
     # 语义不变：每候选仍是"自身 6 个 ±15% 邻点"的对照；异常时的 verdict 也按候选逐个还原。
     plan = []          # 逐候选的执行计划（保序，含 insufficient 占位）
     all_specs = []     # 合并后的全部回测 spec
+    # D-155a：opt[:8] 截断之外的定向候选记账（截断判据未动）
+    for c in opt[8:]:
+        _tl.record_directed_elim(cyc, c, "control", "gate=top8_truncate fitness=%s" % c.get("fitness"),
+                                 logger=log)
     for c in opt[:8]:
         tpl, sym, tf = c["template"], c["symbol"], c.get("tf", "1d")
         muts = params.perturb_numeric(tpl, c["params"], n=6, rel=0.15)
@@ -140,6 +151,13 @@ def run(state, ctx):
         controlled.append({**c, "robustness": round(robust, 2), "verdict": verdict,
                            "why": why})
     write_json_atomic(outdir / "controlled.json", controlled)
+    # D-155a：对照判定非 pass 的定向候选记账（verdict 由上方原判据产生，此处只读）
+    for x in controlled:
+        if x.get("verdict") != "pass":
+            _tl.record_directed_elim(
+                cyc, x, "control",
+                "gate=%s robustness=%s fitness=%s" % (x.get("verdict"), x.get("robustness"), x.get("fitness")),
+                logger=log)
     n_pass = sum(1 for x in controlled if x["verdict"] == "pass")
     n_insuf = sum(1 for x in controlled if x["verdict"] == "insufficient")
     n_over = len(controlled) - n_pass - n_insuf

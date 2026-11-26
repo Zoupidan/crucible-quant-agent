@@ -55,6 +55,13 @@ CORE_FACTOR_POOL = [
     {"name": "atr_pinbar_reject_v1", "family": "reversal", "idea": "关键支撑阻力位长影线拒决"},
 ]
 
+# D-155a：Worker 步骤 → config.ROLE_REASONING_EFFORT 角色键（挖掘/组合层=medium，见 config）。
+#   未列入的步骤走通用 "worker"（low）。
+_WORKER_ROLE_KEY: Dict[str, str] = {
+    "AlphaMiner": "alpha_miner",
+    "ComboArchitect": "combo_architect",
+}
+
 
 def _call_worker(prompt: str, model: str, timeout: int, step_name: str) -> Optional[Dict[str, Any]]:
     """统一的轻量 Worker LLM 调用封装，带超时与容错。
@@ -81,7 +88,10 @@ def _call_worker(prompt: str, model: str, timeout: int, step_name: str) -> Optio
                 temperature=temp,
                 model=model,
                 timeout=timeout,
-                reasoning_effort="low",   # 2026-09-18 用户裁定：非 CEO 角色最低推理
+                # D-155a：按角色键取档（AlphaMiner/ComboArchitect=medium，挖掘/组合层）；
+                #   未登记/非法值由 config.role_effort 回落，再兜底 low（保持旧行为）。
+                reasoning_effort=(config.role_effort(_WORKER_ROLE_KEY.get(step_name, "worker"))
+                                  or "low"),
                 # D-065：显式标注角色。本调用**不经 llm.chat()**，role 不会被 chat()
                 # 的分支自动填上；`_chat_ark` 的 role 默认为 None（不表态，避免静默误分类）。
                 # 不标的话 4 个 Worker 会在 `ARK_OK` 里被记成 role=supervisor —— 而
@@ -556,6 +566,17 @@ def _step_actuary_payout(combos: List[Dict[str, Any]], state: Dict[str, Any],
     return priced
 
 
+def _directed_elim(state: Dict[str, Any], item: Any, detail: str) -> bool:
+    """D-155a：定向假设提案在 worker_pipeline 被否决时记账（stage=worker_pipeline）。只记录，不改否决。"""
+    try:
+        import directed_elim as _tl
+        cyc = (state or {}).get("cycle", _TELEMETRY_CYCLE[0]) if isinstance(state, dict) else _TELEMETRY_CYCLE[0]
+        return _tl.record_directed_elim(cyc, item, "worker_pipeline", detail, logger=log)
+    except Exception as e:  # noqa: BLE001
+        log.warning("worker_pipeline 定向淘汰记账失败(已忽略): %s", e)
+        return False
+
+
 def _step_red_verify(priced_combos: List[Dict[str, Any]], state: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Worker 4: 红军前置证伪员 —— v5.0 起为**确定性红队引擎，零 LLM 往返**（§2.4.1）。
 
@@ -589,10 +610,12 @@ def _step_red_verify(priced_combos: List[Dict[str, Any]], state: Dict[str, Any])
         if _la:
             log.warning("RedVerifier 前视硬拦截，丢弃提案: %s", "；".join(_la[:3]))
             la_hits += 1
+            _directed_elim(state, item, "gate=lookahead " + "；".join(_la[:2]))
             continue
         prop = _mechanic_harden(item)
         if not prop:
             harden_failed += 1
+            _directed_elim(state, item, "gate=harden_failed")
             continue
         if _factor_names(prop) != _factor_names(item):
             _la2 = _factor_lookahead_check(prop, diag=diag)
@@ -600,6 +623,7 @@ def _step_red_verify(priced_combos: List[Dict[str, Any]], state: Dict[str, Any])
                 log.warning("RedVerifier 前视硬拦截（加固注入因子后复检），丢弃提案: %s",
                             "；".join(_la2[:3]))
                 la_hits += 1
+                _directed_elim(state, item, "gate=lookahead_recheck " + "；".join(_la2[:2]))
                 continue
         final_clean.append(prop)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

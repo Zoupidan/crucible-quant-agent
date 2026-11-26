@@ -176,6 +176,12 @@ class TestLedgerRecording(_LedgerTestBase):
 class TestVarTrialsDerived(_LedgerTestBase):
     def test_var_trials_derived_from_ledger_not_constant(self):
         """(b) var_trials 必须来自台账测量，且随数据变化——不是任何常数。"""
+        # D-155c：本测试的"等于台账稳健估计值"是 D-147 口径契约 ⇒ 钉在 legacy；
+        # denoised 口径（V = MAD² − Lo 噪声）由 test_d155c_dsr_denoise 覆盖。
+        from unittest import mock
+        _env = mock.patch.dict("os.environ", {"DSR_V_MODE": "legacy"})
+        _env.start()
+        self.addCleanup(_env.stop)
         # 低离散样本
         trials_ledger.record_results(
             [_res(1.0 + 0.01 * i, params={"i": i}) for i in range(300)], cycle=1)

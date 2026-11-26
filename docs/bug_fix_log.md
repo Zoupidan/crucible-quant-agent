@@ -7286,3 +7286,20 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **提交**：本地未提交；待部署。
 - **回滚点**：`FACTOR_MINER_OSS_MODE=off`、`HYP_DATA_GAP_REVIVE_N=0`；代码回退本次改动文件。
 - **风险/未闭合**：开源因子 on 入池后 DSR 的 N 随试验增长；LLM 通道另 2 次结果需线上 ledger 核实；禁区 worker_pipeline 未改。
+
+## [2026-11-26] D-155a 定向假设 prestage 证伪记 unknown_gate（optimize/control/worker_pipeline 淘汰不留痕）
+
+- **现象/根因**：线上最新两条证伪为 `prestage:unknown_gate`。只有 challenge 写 discard；optimize/control/worker_pipeline 淘汰定向候选不写 discard，且 optimize 变体 rationale 丢失 `[HYP-DIRECTED]` 标签，`_prestage_detail` 无从命中。
+- **修法**：新模块 `directed_elim.py`（`record_directed_elim`，discard 行带 `hyp_id`；trials_ledger.py 未改）；optimize 6 处、control 3 处、worker_pipeline 3 处淘汰点补记账；变体透传父标签；AlphaMiner/ComboArchitect 推理档 medium（独立角色键）。详见 DECISIONS §117。
+- **验收**：`tests/test_d155a_directed_elim_stages.py` 9 例；全量 unittest；`check_claims.py` 退出码 0（C-2026-11-26-16）。
+- **提交**：本地未提交；待部署（禁区：optimize.py、control.py、worker_pipeline.py、config.py 需 guard.grant）。
+- **回滚点**：`tmp/bak_d155a/` 原文件备份；env `REASONING_EFFORT_ALPHA_MINER=low`、`REASONING_EFFORT_COMBO_ARCHITECT=low` 可单独回退档位。
+- **风险/未闭合**：medium 档使 Step1/2 延时与 token 上升（需线上 `ARK_OK role=worker reasoning=medium` 观测）；discards.jsonl 行数随定向候选略增。
+
+
+
+## [2026-11-26] D-155c DSR V 被短样本估计噪声撑大；OOS 赔率缺失回退全样本；锁定集已测过计入拒绝
+- **现象**：线上 V≈2.41、SR0≈5.48，1.62/3.25 年候选 SR≈3.3 一律 p≈0.91 被拒；`oos_payoff_ratio` 缺失时 OOS E 用全样本赔率；锁定集近邻重复进终审并计入拒绝（14 天 190 条）。
+- **根因/修复**：见 DECISIONS §118。文件：`agent/dsr_effective.py`、`agent/nodes/evolve_gate.py`、`tests/test_d155c_dsr_denoise.py`、`tests/test_trials_ledger.py`（1 例钉 legacy）、`tests/test_board_request.py`（契约补 1.5）。
+- **回滚点**：`DSR_V_MODE=legacy` 即时回退 V；代码级回滚 = git 还原上述文件。
+- **风险**：denoised 使短样本候选更严；evolve.py 未按 skip 分流前，B3 的跳过仍会使 tested_count+1 并进 rejected 列表（已不写 rejected_at_gate/breaker/台账丢弃）。**（2026-11-26 补：B3 已完成——evolve.py 已按 `is_locked_skip(why)` 直接 continue，不计 tested_count/rejected/structure_reject/因子扣分。）**

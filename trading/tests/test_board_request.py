@@ -195,10 +195,11 @@ class TestNotifyDoesNotLoseRequest(_Base):
 
 class TestNoThresholdDuplication(unittest.TestCase):
     def test_module_does_not_hardcode_floor_values(self):
-        """底线数值的唯一真源是 objective_floor，本模块不得复制 2.0/300/7.0。"""
+        """底线数值的唯一真源是 objective_floor（现值 F1=1.50 / F2=52 / F3=7 天），本模块不得复制；
+        旧值 2.0/300/7.0 同样禁止出现（D-155c B5：契约按 objective_floor 现值补齐）。"""
         import inspect
         src = inspect.getsource(BR)
-        for bad in ("2.0", "300", "7.0"):
+        for bad in ("2.0", "300", "7.0", "1.50", "1.5"):
             self.assertNotIn(bad, src.replace("MAX_RETRIES", ""),
                              "本模块不应出现底线数值 %s" % bad)
 

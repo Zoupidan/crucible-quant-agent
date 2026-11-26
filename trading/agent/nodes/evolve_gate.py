@@ -83,6 +83,22 @@ def _check_locked_region_duplicate(state, spec, eps=0.06, max_visits=None):
                       f"本区域近邻复验{nb_visits}/{max_visits}次)"), True
     return False, "", is_nb
 
+LOCKED_SKIP_PREFIX = "SKIP_LOCKED_TESTED:"
+
+
+def _locked_skip(state, key, why):
+    """D-155c B3：锁定集已测过 ⇒ 跳过（非拒绝）。不写 rejected_at_gate / template_breaker /
+    台账丢弃，只计 state.locked_skip_count 并打 [LOCKED-SKIP] 审计行。"""
+    state["locked_skip_count"] = int(state.get("locked_skip_count", 0) or 0) + 1
+    log.info("[LOCKED-SKIP] cyc=%s key=%s why=%s (不进终审、不计拒绝)",
+             state.get("cycle"), key, why)
+    return None, LOCKED_SKIP_PREFIX + why
+
+
+def is_locked_skip(why):
+    return isinstance(why, str) and why.startswith(LOCKED_SKIP_PREFIX)
+
+
 def _gate_key(c):
     """终审/槽位排序用的假设 key，与 _final_gate/种群同口径（含真实 symbol）。"""
     return population.key_of({"template": c["template"], "symbol": c.get("symbol", "CROSS"),
@@ -770,11 +786,14 @@ def _final_gate(state, r):
 
     # 防重三件事全部前置到终审入口（对抗审计 L1-4/C，2026-08-23）：
     # ① 精确 key 已测过 → 拦；② 近邻区域已测过 → 拦；③ 受理即记账（消耗区域预算）。
+    # D-155c B3：已测过（精确 key / 同参 / 近邻预算用尽）= 零信息增量，**不是**假设失败 ⇒
+    # 跳过：不写 rejected_at_gate、不计 template_breaker、不记台账丢弃（判据本身不变）。
+    # 返回 why 以 LOCKED_SKIP_PREFIX 开头，调用方据此不计入拒绝统计。
     if key in state.setdefault("locked_tested", {}):
-        return _reject("锁定集已测过")
+        return _locked_skip(state, key, "锁定集已测过")
     is_dup, dup_why, is_nb = _check_locked_region_duplicate(state, spec, eps=0.06)
     if is_dup:
-        return _reject(dup_why)
+        return _locked_skip(state, key, dup_why)
     state.setdefault("locked_tested_regions", {}).setdefault(
         params.niche_key_of(spec), []).append(spec["params"])
     if is_nb:
@@ -876,8 +895,13 @@ def _final_gate(state, r):
             f"条件内数学期望不足(inner_E={_rg['inner_E']:+.3f}R<+{_min_e:.2f}R, "
             f"gate={_rg['gate'] or '?'}, 全样本E仅作观测值)")
     oos_wr = float(r.get("oos_win_rate", 0.0) or 0.0)
-    oos_payoff = float(r.get("oos_payoff_ratio", r.get("payoff_ratio", 0.0)) or 0.0)
     oos_tr = int(r.get("oos_trades", 0) or 0)
+    # D-155c B1：OOS 赔率缺失 ⇒ UNKNOWN 并拒绝（旧版回退全样本 payoff_ratio = 用样本内数据冒充 OOS 证据）
+    if oos_tr >= 5 and r.get("oos_payoff_ratio") is None:
+        log.warning("[OOS-E] cyc=%s key=%s 判定=UNKNOWN 原因=oos_payoff_ratio_missing "
+                    "action=fail_closed_reject", state.get("cycle"), key)
+        return _reject("OOS数学期望不可度量(oos_payoff_ratio缺失,UNKNOWN,不回退全样本)")
+    oos_payoff = float(r.get("oos_payoff_ratio") or 0.0)
     oos_e = oos_wr * oos_payoff - (1.0 - oos_wr)
     if oos_tr >= 5 and oos_e < _min_e:
         # M1：**无 regime 守卫**。有标签时 OOS E 照旧否决（上一版在这里加了
@@ -999,8 +1023,9 @@ def _final_gate(state, r):
     #
     # 【为什么必须有这一道】董事会三条底线（非对称盈亏比 / 高换手 / 周内持仓）
     #   此前处于「有声明、无拦截」：F1 由 4b 以实绩赔率执法，但
-    #     · F2（年化换手 >= 300）：门禁 B 只查 `min_trades_per_year >= 120`
-    #       ⇒ `120 <= turnover_yr < 300` 的候选**照常放行**（HANDOFF §10 P0-3 实测）；
+    #     · F2（年化换手 >= objective_floor.FLOORS 现值 52；D-138 由 300 下调，数值以该文件为准）：
+    #       门禁 B 只查 `min_trades_per_year`（现值见 config.VALIDATE_RULE）
+    #       ⇒ 历史上曾出现频次门放行而换手底线不达标的候选（HANDOFF §10 P0-3 实测）；
     #     · F3（平均持仓 <= 7 天）：**本文件此前没有任何持仓天数判据**。
     #   位置：4c 之后、DSR（门禁 5）之前 —— 代价最低的确定性判据先跑，
     #   不让一个已违反底线的候选白烧 DSR/置换/回测算力。
@@ -1077,6 +1102,8 @@ def _final_gate(state, r):
     ret_kurt = float(r.get("return_kurtosis", 3.0) or 3.0)
 
     t_days = int(float(r.get("years", 3.0) or 3.0) * 365.25) if r.get("t_samples") is None else int(r["t_samples"])
+    import dsr_effective  # D-155c：DSR_V_MATCH=on 时按候选 years/tf 匹配估 V（默认 off ⇒ 原值）
+    var_trials = dsr_effective.matched_var(r.get("years"), r.get("tf"), var_trials, _dsr_diag)
     dsr_result = backtest_lib.deflated_sharpe_ratio(
         observed_sharpe=obs_sharpe,
         n_trials=tested_n,
@@ -1100,14 +1127,16 @@ def _final_gate(state, r):
     log.info(
         "[DSR] cyc=%s key=%s | n_trials=%s (ledger=%s tested_count=%s floor=%s) | "
         "var_trials=%.4f (measured=%s src=%s floor=%s floored=%s) | "
-        "expected_max_sr=%.4f observed_sr=%.4f p=%.4f | ledger_retained=%s pruned=%s",
+        "expected_max_sr=%.4f observed_sr=%.4f p=%.4f | ledger_retained=%s pruned=%s | "
+        "t_samples=%s years=%s V_mode=%s",
         state.get("cycle"), r.get("template"), _dsr_diag.get("n_trials"),
         _dsr_diag.get("n_from_ledger"), _dsr_diag.get("n_from_tested_count"),
         _dsr_diag.get("n_floor"), var_trials, _dsr_diag.get("var_measured"),
         _dsr_diag.get("var_source"), _dsr_diag.get("var_floor"),
         _dsr_diag.get("var_floored_to_floor"), dsr_result["expected_max_sr"],
         obs_sharpe, dsr_result["dsr_pvalue"], _dsr_diag.get("n_retained"),
-        _dsr_diag.get("n_pruned"))
+        _dsr_diag.get("n_pruned"), dsr_result.get("t_samples"), r.get("years"),
+        _dsr_diag.get("V_mode", "legacy"))
 
     # 门禁判定：N 下限与 var 下限已由 derive_dsr_inputs 的 fail-loud 护栏保证，
     # 故此处不再保留 `tested_n >= 10` 的短路（旧实现的空操作逃逸口）。

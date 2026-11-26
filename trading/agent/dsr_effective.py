@@ -182,6 +182,9 @@ def apply(diag, agg, n_tested):
         diag["var_method"] = "legacy_pooled_mad(strata_insufficient)"
     n_trials = max(n_clusters, n_floor)
     var_trials = max(float(v_meas), noise_floor, var_floor)
+    if v_mode_env() == "denoised":  # D-155c：legacy 下本分支不执行，diag/返回值/日志与 D-147 逐字节相同
+        v_meas, src, noise_floor, var_trials = _d155c_apply(diag, rows, min_sample, var_floor,
+                                                            v_meas, src, noise_floor, var_trials)
     diag.update({
         "n_trials": int(n_trials), "n_effective_clusters": n_clusters,
         "n_floor_binding": n_clusters < n_floor, "n_from_tested_count": n_tested,
@@ -198,3 +201,128 @@ def apply(diag, agg, n_tested):
              diag["expected_max_sr"], diag["n_trials_legacy"], diag["var_trials_legacy"],
              diag["expected_max_sr_legacy"])
     return int(n_trials), float(var_trials)
+
+
+# =============================================================================
+# D-155c（2026-11-26）：V 去估计噪声（errors-in-variables 修正），N 口径不变
+#
+# 根因：台账里各试验的**观测**年化夏普 SR_i = 真实 SR_i + 估计误差 e_i，
+#   Var(观测) = Var(真实离散度) + E[σ_i²]。台账一半以上是 0.24–0.54 年短样本，
+#   σ_i² ≈ 1/years 量级（0.54 年 ≈ 1.85），D-147 的分层 MAD 方差 V≈2.41 主要是
+#   抽样噪声而非策略间真实离散度；且 0.5/yt 地板又按"短样本中位年限"把地板抬高。
+#   把噪声撑起来的 V 喂进 E[max SR] 去卡 1.62/3.25 年候选 ⇒ 口径不匹配、过严。
+# σ_i² 采用 Lo(2002)/Mertens 渐近方差，单位与 backtest_lib.deflated_sharpe_ratio
+#   **完全一致**（日频 ann=365.25，sr_p = SR_ann/√365.25，T=years·365.25 天）：
+#     Var(SR_ann) = 365.25·(1 + 0.5·sr_p²)/T = (1 + 0.5·SR_ann²/365.25)/years
+#   （注意：若把年化 SR 直接代入 (1+0.5·SR²)/T 会把高阶项放大 365 倍，单位错。）
+# 修法：每个 (template, tf) 层内 V_s = MAD²_s − mean_s(σ_i²)，截断于 0，按层样本加权；
+#   V = max(V_denoised, DSR_VAR_DENOISED_FLOOR(默认 0.5) , DSR_VAR_TRIALS_FLOOR)。
+#   地板 0.5 的依据：① = 修复前历史硬编码值，且是 trials_ledger.assert_dsr_inputs_ok 的
+#   fail-loud 下限（不得放松护栏）；② 回放里长样本层（≥2 年）去噪后 V≈0.11，地板高于
+#   一切实测值 ⇒ 是保守约束；③ 空策略假阳性检验在 0.5 下 ≤5%（见 DECISIONS §118）。
+#   0.5/yt 噪声地板在 denoised 下**撤销**：去噪后再按短样本噪声加地板等于把噪声加回去。
+# 匹配选项（DSR_V_MATCH=on，默认 off）：只用 years ≥ 0.8×候选 years 的同 tf 试验估 V。
+# 开关：DSR_V_MODE=legacy|denoised（默认 denoised）；legacy 一键回退到 D-147 逐字节行为。
+# =============================================================================
+_D155C_ANN = 365.25
+_DEF_VAR_DENOISED_FLOOR = 0.5
+
+
+def v_mode_env():
+    m = str(os.environ.get("DSR_V_MODE", "denoised") or "denoised").strip().lower()
+    return "legacy" if m == "legacy" else "denoised"
+
+
+def lo_noise_var(sharpe_ann, years):
+    """年化夏普估计方差（Lo/Mertens，与 backtest_lib 同单位）。years<=0 返回 None。"""
+    s = _num(sharpe_ann)
+    y = _num(years)
+    if s is None or y is None or y <= 0:
+        return None
+    return (1.0 + 0.5 * s * s / _D155C_ANN) / y
+
+
+def denoised_var(rows, min_stratum=_D147_MIN_STRATUM, min_years=None, tf=None):
+    """分层 MAD 方差减去层内平均估计噪声。返回 (V_or_None, n_used, n_strata, mean_noise)。"""
+    strata = {}
+    for r in rows:
+        s = _num(r.get("sharpe"))
+        if s is None or s == 0.0:
+            continue
+        if tf is not None and r.get("tf") != tf:
+            continue
+        nv = lo_noise_var(s, r.get("years"))
+        if nv is None:
+            continue
+        if min_years is not None and _num(r.get("years")) < min_years:
+            continue
+        strata.setdefault((r.get("template"), r.get("tf")), []).append((s, nv))
+    num = 0.0
+    nsum = 0.0
+    den = 0
+    ns = 0
+    for xs in strata.values():
+        if len(xs) < min_stratum:
+            continue
+        vals = [x for x, _ in xs]
+        med = _quantile(sorted(vals), 0.5)
+        mad = _quantile(sorted(abs(x - med) for x in vals), 0.5)
+        if mad and mad > 0:
+            v = (1.4826 * mad) ** 2
+        else:
+            m = sum(vals) / len(vals)
+            v = sum((x - m) ** 2 for x in vals) / (len(vals) - 1)
+        noise = sum(n for _, n in xs) / len(xs)
+        num += len(xs) * max(0.0, v - noise)
+        nsum += len(xs) * noise
+        den += len(xs)
+        ns += 1
+    if not den:
+        return None, 0, 0, None
+    return num / den, den, ns, nsum / den
+
+
+def denoised_floor(var_floor):
+    return max(float(_cfg("DSR_VAR_DENOISED_FLOOR", _DEF_VAR_DENOISED_FLOOR)), float(var_floor))
+
+
+def _d155c_apply(diag, rows, min_sample, var_floor, v_meas, src, noise_floor, var_trials):
+    diag["var_trials_d147"] = float(var_trials)
+    v, n, ns, noise = denoised_var(rows)
+    diag.update({"V_mode": "denoised", "var_denoised_raw": v, "var_denoised_n": n,
+                 "var_denoised_strata": ns, "var_noise_mean": noise})
+    if v is None or n < min_sample or not math.isfinite(v):
+        diag["V_mode"] = "denoised(fallback_d147:insufficient)"
+        return v_meas, src, noise_floor, var_trials
+    diag["var_method"] = "d155c_strata_mad_minus_lo_noise"
+    return float(v), src, 0.0, max(float(v), denoised_floor(var_floor))
+
+
+def matched_var(cand_years, cand_tf, var_trials, diag=None):
+    """D-155c：把 V 换算到**候选自己的样本长度**：V_eff = V_true + σ²_null(候选 years)。
+
+    Bailey-LdP 的 V[SR_n] 是"试验**估计**夏普"的离散度，本身含估计噪声；去噪后若不把
+    噪声按候选 T 加回，短样本空策略 best-of-2750 的假阳性实测 14%（回放）。
+    加回候选长度的噪声 = 让 N 个试验"都与候选同长"时的 E[max SR]，口径匹配。
+    DSR_V_MATCH=on 时 V_true 改用 years ≥ 0.8×候选 且同 tf 的子集估计（样本不足则用全量）。
+    legacy 模式 / 候选 years 缺失 ⇒ 原值不变。结果不低于 denoised_floor。"""
+    if v_mode_env() != "denoised" or not str(diag.get("V_mode", "") if diag else "").startswith("denoised"):
+        return var_trials
+    if diag.get("var_method") != "d155c_strata_mad_minus_lo_noise":
+        return var_trials
+    y = _num(cand_years)
+    if y is None or y <= 0:
+        diag["var_cand_noise"] = None
+        return var_trials
+    var_floor = float(_cfg("DSR_VAR_TRIALS_FLOOR", _DEF_VAR_FLOOR))
+    v_true = max(float(diag.get("var_denoised_raw") or 0.0), 0.0)
+    if str(os.environ.get("DSR_V_MATCH", "off")).lower() == "on":
+        v, n, ns, _ = denoised_var(_read_window_rows(), min_years=0.8 * y, tf=cand_tf)
+        diag.update({"var_matched_raw": v, "var_matched_n": n, "var_matched_years_min": 0.8 * y})
+        if v is not None and n >= int(_cfg("DSR_LEDGER_MIN_SAMPLE", _DEF_MIN_SAMPLE)):
+            v_true = float(v)
+    cn = lo_noise_var(0.0, y)
+    diag["var_cand_noise"] = cn
+    v_eff = max(v_true + cn, denoised_floor(var_floor))
+    diag["var_trials_matched"] = v_eff
+    return v_eff

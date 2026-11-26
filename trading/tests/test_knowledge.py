@@ -408,7 +408,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   CONTROL_FITNESS_FLOOR）**逐字未动**；只改"怎么跑"，不改"判什么"。
             #   判据 `tests/test_d130_control_batch.py`；等价性实测 48 条 0 差异
             #   （`scripts/_bench_final.sh`，见 docs/性能评估_延迟与并行_20261103.md 附录 A）。
-            "trading/agent/nodes/control.py": "0ad54fff614f400860190909add14ad4",
+            # D-155a（2026-11-26）：定向候选在 control 非 pass / top8 截断处补记 discard（stage=control），
+            #   verdict 判据不变；old 0ad54fff614f400860190909add14ad4。
+            "trading/agent/nodes/control.py": "6fb1c29f657697d778e67ab8b2a5af18",
             # D-084（2026-09-29）重登记：symbol 透传（族键含 symbol + 变体随父复测）。
             #   重登记不是"改常量洗白"——test_d006_anchors_are_committed 正是为此存在：
             #   锚值只能由**一次提交**变更，工作区未提交即红。回滚点
@@ -446,7 +448,9 @@ class TestKnowledgeNode(unittest.TestCase):
             #   旧口径 → E<0.20 拒 ⇒ challenge/optimize 结构性零幸存者、validated 恒 0。
             # R3（2026-11-18）：TPY 入口门禁与 VALIDATE_RULE["min_trades_per_year"]（52）对齐，
             #   tag 回滚点 `pre-r1r2r3-20261118` + 双锚同批落地。
-            "trading/agent/nodes/optimize.py": "5c73e6f9b706c9ab692816403275757c",
+            # D-155a（2026-11-26）：入口三重门/slot/家族择一/变体门/top10 截断处为定向候选补记 discard
+            #   （stage=optimize），并把父 [HYP-DIRECTED] 标签透传给变体；判据不变；old 5c73e6f9b706c9ab692816403275757c。
+            "trading/agent/nodes/optimize.py": "cc1a3fc92a5e430ff7942c304985a332",
             # D-135-RW（2026-11-13）：终审怀疑 #2 返工——4 个 ATR 原型纯 ATR 化
             #   （pop 固定 sl/tp/trail，原型键集=唯一真源），同一提交同步锚（铁律 17）。
             "trading/agent/llm_backup.py": "c24138fb81579706bb97c769b9c05b50",
@@ -463,7 +467,9 @@ class TestKnowledgeNode(unittest.TestCase):
             # D-145（2026-11-26）：P2/P3 接入 hypothesis_registry.sync_cycle + portfolio_engine.evaluate_validated_portfolio
             #   及 needs_research_refresh 闭环路由，未改门槛/模板环；old 6fbb5e4e1aa95af0116fbc8b480f486b。
             # D-145 接续（2026-11-26）：P3-3 终审通过持久化 OOS 收益 + evolve_from_pop 传 returns_by_key。
-            "trading/agent/nodes/evolve.py": "dc35ee72aa3eb45fb8a647fda71eb6c6",
+            # D-155c B3（2026-11-26）：evolve.py 重锚——_final_gate 后 is_locked_skip ⇒ continue
+            #   （不计 tested_count/rejected/structure_reject/因子扣分）。旧值 dc35ee72aa3eb45fb8a647fda71eb6c6。
+            "trading/agent/nodes/evolve.py": "614e62e40955f06bd074e5c44c7bb37c",
             # D-084 同批第三份：worker_pipeline.py 亦属禁区且本轮合法改过（铁律 17 要求
             #   「改禁区文件必须同时确认 ① tag 回滚点 ② 在 D-006 锚清单内」）。
             #   锚覆盖由 7 个文件扩到 9 个 —— 仍不覆盖全部 20 禁区文件（AGENTS.md §9 #18）。
@@ -478,7 +484,10 @@ class TestKnowledgeNode(unittest.TestCase):
             # D-145（2026-11-26）：扩展 7 个非OHLCV 结构因子目录、opt-in event_gate 与已证伪方向避让；old ef1d50110f661c91bb169f3452683c97。
             # D-152（2026-11-26）：_factor_lookahead_check 对内建非OHLCV结构因子回退到 factor_combo
             #   源码（含直接调用的同模块辅助函数）扫描，否决语义不变；tag d152-baseline；old de39b5a04ab8ca3b1254b477515b8505。
-            "trading/agent/worker_pipeline.py": "1cc7528f494bcaad3b046d246584b21f",
+            # D-155a（2026-11-26）：RedVerifier 否决处为定向候选补记 discard（stage=worker_pipeline）；
+            #   AlphaMiner/ComboArchitect 推理档改读 role_effort("alpha_miner"/"combo_architect")=medium；
+            #   old 1cc7528f494bcaad3b046d246584b21f。
+            "trading/agent/worker_pipeline.py": "762a067713d0d976db584429e1e23edb",
             # D-135-RW（2026-11-13）：终审怀疑 #2 返工——_ATR_DEFAULTS 补 trail_atr=2.0、
             #   删除静态 trail_act 预填（严禁固定百分比短路撮合层动态 1R 缓冲），同批锚。
             # D-135-RW 二次（终审对抗 #3 高危旁路）：部分 ATR 键输入逐键补齐（全缺全注
