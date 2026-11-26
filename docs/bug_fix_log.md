@@ -7260,6 +7260,7 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **现象/根因**：D-151/D-152 上线后 08:33 起定向 spec 0 条、prestage 记账 0 次。`_directed_hypothesis_specs` 只取 proposed；5 条瓶颈类 proposed 映射不到因子被跳过；2 条 testing 不会再出 spec，且被 D-151 `_busy` 去重挡住自身因子集合。
 - **修法**：[`strategy.py`](../trading/agent/nodes/strategy.py) 候选改为 testing（failures<3，按 `updated_cycle` 从旧到新轮换）优先、其后 proposed；testing 用自身 ≥2 个结构内建因子；`_busy` 只拦其他假设；名额仍 ≤2；无可映射因子的 proposed 保持原状并一次性打日志。未动禁区文件，未新增状态值。
 - **验收**：新测试 `test_d153_hyp_retest.py` 与 D-151/D-145/knowledge 共 44 passed；`check_claims.py` 退出码 0（锚点续接 C-2026-11-26-09）。
-- **提交**：本地 `c3c9d1f`；VPS 待部署。
+- **提交**：本地 `c3c9d1f`；VPS `7106d8f`（`strategy.py` 两端 SHA1 `96b248b5a75ec99242f15ab83990d519e22c5558`）。
+- **上线**：08:52 重启后三服务 active、无 Traceback、无回测故障（仅 08:57 一次 `ARK_FAST_RETRY` 读超时，正常重试）；cycle 18080 生成 2 条续测 spec，`hyp_f0e3128269`/`hyp_4bbcb2e134` 于 cycle 18082 达 3/3 前置失败转 `falsified`（`prestage:未进入终审`），非 D-151 副作用；09:22 cycle 18084 台账 archived 14 / proposed 6 / falsified 2 / testing 2，validated 0；「源码不可定位」0 次。
 - **回滚点**：代码回退 `c3c9d1f`。
 - **风险/未闭合**：瓶颈类 proposed 仍无出口；回测整体崩溃的一轮也会记前置失败（D-151 遗留）。

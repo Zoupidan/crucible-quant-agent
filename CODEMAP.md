@@ -74,7 +74,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | `universe_regen.py` | 249 | 宇宙 1d 日线与排程临近过期时的自动刷新/重生成（闸门 7） | 否 |
 | `backtest_lib.py` | 3113 | 纯标准库向量化/有状态回测内核（v5.0/v5.1：`locked_dir`、`pos_trace`、ATR 自适应出场、DSR/CPCV/Walk-Forward/排列检验、3 级 CAS 缓存） | **是** |
 | `factor_combo.py` | 2275 | 多因子组合引擎（因子评估、`weighted_score`/`consensus` 融合与沙箱调用；D-143/D-145 结构因子 + `event_gate`；D-146 流因子可见降级与 `flow_factor_coverage()`） | 否 |
-| `hypothesis_registry.py` | 835 | D-145 假设台账：摄入 research_briefs/worker_hypotheses/audit 瓶颈，proposed→implementing→testing→validated/falsified 状态机 | 否 |
+| `hypothesis_registry.py` | 835 | D-145 假设台账：摄入 research_briefs/worker_hypotheses/audit 瓶颈，proposed→implementing→testing→validated/falsified 状态机；D-151 `register_directed_spec`/`_settle_directed_pending`（定向 spec 未进终审记前置失败）、`factor_set_of` 因子集合去重、`record_trial_outcome(match_factors=)`；D-153 testing 续测由 `strategy._directed_hypothesis_specs` 驱动 | 否 |
 | `portfolio_engine.py` | 401 | D-145 组合引擎：相关矩阵、正交选择（\|ρ\|<0.50）、反波动率加权，写 `evolution/portfolio_report.json` | 否 |
 | `tg_ceo_bridge.py` | 1529 | D-141 Telegram CEO 双向桥（`trading-tg-ceo.service`）：zone_proposal 裁定、近 6h 上下文、假设/组合摘要 | 否 |
 | `factor_eval.py` | 1337 | 因子库批量 IC / 相关性与活跃度评估（配合 `factor-eval-refresh.timer` 刷新） | 否 |
@@ -84,7 +84,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | `population.py` | 864 | 生态位种群管理、在位保护、超龄僵尸驱逐（D-138 R2）与日落淘汰 | **是** |
 | `rotation.py` | 292 | 横截面动量轮动引擎与多币种序列对齐 | 否 |
 | `worker.py` | 427 | 回测子进程 Worker（数据集分片隔离执行，防止单轮内存膨胀） | 否 |
-| `worker_pipeline.py` | 943 | 4-Worker 敏捷假设中台流水线（创意生成 + 确定性精算/红队前视硬检） | **是** |
+| `worker_pipeline.py` | 943 | 4-Worker 敏捷假设中台流水线（创意生成 + 确定性精算/红队前视硬检；D-152 `_builtin_factor_trees` 对内建结构因子做 AST 前视扫描） | **是** |
 
 ### 3.2 验证门禁、基准对比与研究工具（`trading/agent/`）
 
@@ -157,6 +157,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 - **监控/诊断/部署探针**：`health_watchdog.py`（看门狗）、`probe_llm_cache.py`（KV 缓存探针）、`arch_orphan_scan.py`（孤儿模块扫描）、`secret_scan.py`（凭据扫描）、`rolling_diag_report.py`、`prune_guard.py`
 - **基准与离线复算**：`verify_measurement_chain.py`（回测复算校验）、`run_regime_baseline.py`、`run_beta_baseline.py`、`run_independent_eval.py`、`probe_control_overfit.py`、`analysis_inputs.py`、`freeze_snapshot.py`
 - **宇宙与行情维护**：`build_universe_schedule.py`、`universe_1d_refresh.py`、`fetch_universe_1d.py`、`fetch_binance_metrics.py`、`pit_universe_probe.py`、`preheat_backfill.py`、`_universe_probe.py`、`_universe_1d_probe.py`、`purge_unreachable_factor_ledger.py`
+- **一次性数据修复**：`d151_dedupe_hypotheses.py`（D-151 假设台账按因子集合去重）
 - **源码级静默缺陷普查（`trading/tools/`）**：`audit_bare_except.py`、`audit_silent_degradation.py`
 - **systemd 部署件（`trading/deploy/`）**：`trading-agent.service`、`trading-web.service`、`health-watchdog.{service,timer}`、`factor-eval-refresh.{service,timer}`、`prefetch-flow.{service,timer}`、`trading-tg-ceo.service`（D-141）、`trading-alt-data.{service,timer}`（D-144 6h 另类数据采集）、`install_health_watchdog.sh`、`uninstall_health_watchdog.sh`、`render_units.sh`、`stop_bleed.sh`
 

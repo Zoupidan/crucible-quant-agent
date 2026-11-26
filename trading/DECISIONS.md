@@ -5568,7 +5568,7 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 
 ## 114. D-153（2026-11-26）— 定向假设续测：testing 假设每轮再出 spec（假设台账永远走不到 falsified/validated）
 
-**提交**：本地 `c3c9d1f`；VPS 待部署。
+**提交**：本地 `c3c9d1f`；VPS `7106d8f`（`strategy.py` 两端 SHA1 `96b248b5a75ec99242f15ab83990d519e22c5558`），08:52 重启后三服务 active、无 Traceback。
 **改动范围**：`trading/agent/nodes/strategy.py`（`_directed_hypothesis_specs`）、新测试 `trading/tests/test_d153_hyp_retest.py`、`docs/claims_ledger.md` 锚点续接（C-2026-11-26-09）。
 
 ### 1. 裁定
@@ -5583,3 +5583,5 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 ① 瓶颈类 proposed 仍无出口，需另行设计映射或归档机制；② D-151 遗留副作用仍在：回测整体崩溃的一轮也会记一次前置失败，续测后该副作用会更快推进 falsified。
 ### 5. 回滚
 代码回退 `c3c9d1f`；台账无数据迁移，无需恢复文件。
+### 6. 线上验证
+闭环已跑通：cycle 18080 生成 2 条续测 spec；`hyp_f0e3128269`、`hyp_4bbcb2e134` 于 cycle 18082 达 3/3 前置失败转 `falsified`（原因 `prestage:未进入终审`）；随后 `hyp_e0cb5e0992`、`hyp_de0e1b7095` 接续测试各 1/1。09:22 实测 cycle 18084，台账 archived 14 / proposed 6 / falsified 2 / testing 2，validated 0。08:52 后无 Traceback、无回测故障；唯一可疑日志为 08:57 `ARK_FAST_RETRY` LLM 读超时（正常重试），故本次证伪不是 D-151 副作用所致；前视扫描「源码不可定位」0 次。09:23 清理备份，VPS 仅留 `backups/d153`（172K，原 5.5M）。
