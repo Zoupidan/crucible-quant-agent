@@ -97,6 +97,103 @@ def _audit_path(path: Optional[Union[str, Path]] = None) -> Path:
     return Path(config.D_EVOLUTION) / "audit.json"
 
 
+_ACTIVE_DEDUPE_STATUSES = ("proposed", "testing")
+
+
+def factor_set_of(entry: Any) -> frozenset:
+    """D-151: normalized factor-name set (stem, lowercased) used for dedupe."""
+    if not isinstance(entry, dict):
+        return frozenset()
+    out = set()
+    for f in entry.get("factors") or []:
+        s = str(f or "").strip().split("@", 1)[0]
+        if s:
+            out.add(Path(s).stem.lower())
+    return frozenset(out)
+
+
+_HYP_DIRECTED_RE = re.compile(r"\[HYP-DIRECTED\]\s*(hyp_[0-9A-Za-z]+)")
+
+
+def extract_directed_hyp_id(obj: Any) -> str:
+    """D-151: pull `hyp_xxx` from a `[HYP-DIRECTED] hyp_xxx: ...` tag (str or spec dict)."""
+    if isinstance(obj, dict):
+        if obj.get("hyp_id"):
+            return str(obj["hyp_id"]).strip()
+        spec = obj.get("spec") if isinstance(obj.get("spec"), dict) else {}
+        texts = [obj.get("rationale"), spec.get("rationale"), obj.get("lineage"), obj.get("key")]
+    else:
+        texts = [obj]
+    for t in texts:
+        m = _HYP_DIRECTED_RE.search(str(t or ""))
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _pending_path(path: Optional[Union[str, Path]] = None) -> Path:
+    return _registry_path(path).parent / "hyp_directed_pending.json"
+
+
+def register_directed_spec(
+    hyp_id: str,
+    cycle: int = 0,
+    spec_key: str = "",
+    path: Optional[Union[str, Path]] = None,
+) -> None:
+    """D-151: remember a directed spec issued this cycle; settled by sync_cycle.
+
+    Any directed spec that never reaches a final verdict (eliminated in challenge /
+    optimize / worker_pipeline / control / slot competition) is booked as a failed trial.
+    """
+    hid = str(hyp_id or "").strip()
+    if not hid:
+        return
+    p = _pending_path(path)
+    raw = state_mod.read_json(p, [])
+    items = raw if isinstance(raw, list) else []
+    cyc = _safe_int(cycle, 0)
+    if any(isinstance(x, dict) and x.get("hyp_id") == hid and _safe_int(x.get("cycle")) == cyc for x in items):
+        return  # same hyp, same cycle → one trial
+    items.append({"hyp_id": hid, "cycle": cyc, "spec_key": str(spec_key or "")[:300]})
+    p.parent.mkdir(parents=True, exist_ok=True)
+    state_mod.write_json_atomic(p, items[-200:])
+
+
+def _settle_directed_pending(
+    final_ids: Set[str],
+    cycle: int,
+    path: Optional[Union[str, Path]] = None,
+) -> int:
+    """Book pending directed specs with no final verdict as prestage failures (by id only)."""
+    p = _pending_path(path)
+    raw = state_mod.read_json(p, [])
+    items = [x for x in (raw if isinstance(raw, list) else []) if isinstance(x, dict)]
+    if not items:
+        return 0
+    booked = 0
+    done: Set[str] = set()
+    for x in items:
+        hid = str(x.get("hyp_id") or "").strip()
+        if not hid or hid in final_ids or hid in done:
+            continue
+        done.add(hid)
+        try:
+            res = record_trial_outcome(
+                hid,
+                passed=False,
+                reason=f"prestage:未进入终审(challenge/optimize/worker_pipeline/control淘汰)@c{_safe_int(x.get('cycle'))}",
+                cycle=cycle,
+                path=path,
+                match_factors=False,
+            )
+            booked += len(res)
+        except Exception as e:  # noqa: BLE001
+            log.warning("D-151 prestage accounting failed for %s (non-fatal): %s", hid, e)
+    state_mod.write_json_atomic(p, [])
+    return booked
+
+
 def _norm_text(val: Any) -> str:
     return re.sub(r"\s+", " ", str(val or "").strip().lower())
 
@@ -375,6 +472,10 @@ def ingest_from_sources(
     reg = load_registry(path=path)
     seen_ids: Set[str] = {e["id"] for e in reg}
     seen_topics: Set[str] = {_norm_text(e.get("topic")) for e in reg if _norm_text(e.get("topic"))}
+    # D-151: active (proposed/testing) factor-set dedupe
+    seen_fsets: Set[frozenset] = {
+        fs for fs in (factor_set_of(e) for e in reg if e.get("status") in _ACTIVE_DEDUPE_STATUSES) if fs
+    }
     cyc = _safe_int(cycle, 0)
     added = 0
 
@@ -386,9 +487,14 @@ def ingest_from_sources(
         nt = _norm_text(norm["topic"])
         if norm["id"] in seen_ids or (nt and nt in seen_topics):
             return
+        fs = factor_set_of(norm)
+        if fs and fs in seen_fsets:
+            return
         seen_ids.add(norm["id"])
         if nt:
             seen_topics.add(nt)
+        if fs:
+            seen_fsets.add(fs)
         reg.append(norm)
         added += 1
 
@@ -582,8 +688,11 @@ def record_trial_outcome(
     cycle: int = 0,
     falsify_after: int = 3,
     path: Optional[Union[str, Path]] = None,
+    match_factors: bool = True,
 ) -> List[Dict[str, Any]]:
     """Record a backtest/gate trial outcome against matching hypotheses.
+
+    D-151: `match_factors=False` → id-only matching (prestage accounting, avoids collisions).
 
     Matches by explicit hypothesis id or overlapping factor names / signal_file stem.
     Promotes to 'validated' on pass; falsifies after `falsify_after` consecutive
@@ -613,7 +722,7 @@ def record_trial_outcome(
         sig_stem = _factor_stem(entry.get("signal_file"))
         if sig_stem:
             entry_factors.add(sig_stem)
-        is_match = (entry.get("id") in id_set) or bool(factor_set & entry_factors)
+        is_match = (entry.get("id") in id_set) or (match_factors and bool(factor_set & entry_factors))
         if not is_match:
             continue
 
@@ -724,6 +833,7 @@ def sync_cycle(
     }
     validated_recorded = 0
     rejected_recorded = 0
+    _final_touched_ids: Set[str] = set()  # D-151: hyps with a final verdict this cycle
 
     for item in newly_validated or ():
         if isinstance(item, dict):
@@ -741,6 +851,7 @@ def sync_cycle(
                     path=path,
                 )
                 validated_recorded += len(res)
+                _final_touched_ids.update(str(e.get("id")) for e in res)
         elif isinstance(item, str) and item.strip():
             entry = pop_by_key.get(item.strip())
             targets = _extract_factors_from_obj(entry) if entry else [item.strip()]
@@ -753,6 +864,7 @@ def sync_cycle(
                 path=path,
             )
             validated_recorded += len(res)
+            _final_touched_ids.update(str(e.get("id")) for e in res)
 
     for item in rejected or ():
         if isinstance(item, dict):
@@ -770,6 +882,7 @@ def sync_cycle(
                     path=path,
                 )
                 rejected_recorded += len(res)
+                _final_touched_ids.update(str(e.get("id")) for e in res)
         elif isinstance(item, str) and item.strip():
             raw_s = item.strip()
             if "(" in raw_s and raw_s.endswith(")"):
@@ -795,11 +908,26 @@ def sync_cycle(
                     path=path,
                 )
                 rejected_recorded += len(res)
+                _final_touched_ids.update(str(e.get("id")) for e in res)
+
+    # D-151: directed specs that never reached the final gate → prestage failure (id-only).
+    # Hyps already touched by final verdicts this cycle are excluded (no double count).
+    prestage_recorded = 0
+    try:
+        final_ids: Set[str] = set(_final_touched_ids)
+        for item in list(newly_validated or ()) + list(rejected or ()):
+            hid = extract_directed_hyp_id(item)
+            if hid:
+                final_ids.add(hid)
+        prestage_recorded = _settle_directed_pending(final_ids, cyc, path=path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-151 prestage settle failed (non-fatal): %s", e)
 
     ingested = ingest_from_sources(cycle=cyc, path=path)
     return {
         "validated_recorded": validated_recorded,
         "rejected_recorded": rejected_recorded,
+        "prestage_recorded": prestage_recorded,
         "ingested": ingested,
     }
 

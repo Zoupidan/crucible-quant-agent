@@ -2818,6 +2818,13 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
         return _degrade("directed_hypothesis", e, "no_directed_specs", [])
     tfs = [t for t in ("1h", "15m", "4h") if t in CRYPTO_TFS] or list(CRYPTO_TFS)
     out: List[Dict[str, Any]] = []
+    # D-151：同因子集合已有 testing 假设 → 不再新开（ingest 时 factors 常为空，映射后才撞车）
+    try:
+        _busy = {_hr.factor_set_of(e) for e in _hr.load_registry(path=registry_path)
+                 if e.get("status") == "testing"}
+    except Exception as e:  # noqa: BLE001
+        log.warning("directed_hypothesis: testing factor-set load failed: %s", e)
+        _busy = set()
     for hyp in cands:
         if len(out) >= lim:
             break
@@ -2825,6 +2832,10 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
         if len(facs) < 2:
             continue
         fa, fb = facs[0], facs[1]
+        _fs = frozenset({fa.lower(), fb.lower()})
+        if _fs in _busy:
+            continue
+        _busy.add(_fs)
         prop = {
             "template": "factor_combo",
             "symbol": "BTCUSDT",
@@ -2855,6 +2866,11 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
             log.warning("directed_hypothesis: mark_testing failed for %s: %s", hyp.get("id"), e)
             continue
         out.append(norm_s)
+        # D-151：登记待结算；未进入终审者在 evolve→sync_cycle 计前置淘汰失败（按 id）
+        try:
+            _hr.register_directed_spec(hyp.get("id"), cycle=cycle, path=registry_path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("directed_hypothesis: register_directed_spec failed for %s: %s", hyp.get("id"), e)
     if out:
         log.info("directed_hypothesis: cycle=%s 生成 %d 条定向 spec", cycle, len(out))
     return out
