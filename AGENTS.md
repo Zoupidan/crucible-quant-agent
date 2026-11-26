@@ -105,7 +105,7 @@ ssh -i "<key.pem>" -p 49222 ubuntu@66.245.221.184 \
 
 | # | 项 | 当前状态 |
 |---|---|---|
-| 1 | **VPS 主循环状态** | 运行中：VPS 已合入至 D-153（本地 `c3c9d1f`，VPS `7106d8f`）。**D-154 本地完成、待部署**（因子挖掘 `factor_miner` + 定向假设去重/冷却，`FACTOR_MINER_MODE` 默认 shadow，见 DECISIONS §115）。实时 cycle / 台账分布以真机现查为准，此处不再记快照数字。 |
+| 1 | **VPS 主循环状态** | 运行中：VPS 已合入至 D-153（本地 `c3c9d1f`，VPS `7106d8f`）。**D-154/D-154c 已上线**（VPS `802c6d1`）：定向假设去重/冷却、开源因子吸收 `FACTOR_MINER_OSS_MODE=on`（36 个入主池）、LLM 挖掘 `FACTOR_MINER_MODE=shadow`、假设因子补全/data_gap 复活/饥饿兜底，见 DECISIONS §115–116。实时 cycle / 台账分布以真机现查为准，此处不再记快照数字。 |
 | 1b | **D-149 写因子通道与簇级证据** | `self_improve` 新增 `probe_cli()` 与沙箱 `write_signal`；`pooled_evidence.py` 作为 DSR/置换之外的额外晋升路径接入 `_final_gate`（日志 `[POOLED-D149]`）。06:32 起每轮 2 条定向假设 spec（D-154 起按假设自身因子生成并去重冷却）；台账分布以真机现查为准。未闭合：`opencode_go` 下其他节点仍先试 CLI；沙箱内建函数少；高相关簇等权合并功效近 0；canary/positive_control 新路径未逐条断言；重跑成员耗算力。 |
 | 2 | **`validated_count = 0` 与 D-147 观察** | validated=0；D-147 修正 DSR 口径（N=2500/簇 1246、V=2.537、SR0=5.59，旧口径 SR0=7.04），SR<3 仍过不了 DSR（功效限制）；deliver 逐笔一致、假设↔因子绑定、组合 OOS 收益已接入。待观察线上 30–50 轮 `[DSR-D147]` 行、假设状态流转与 validated 是否离开 0（见 `docs/HANDOFF_D148_20261126.md`）。 |
 | 2b | **D-148 测试外发事故** | 测试上下文中 `notify` 外发恒为 0（含 `high=True`）；relax_ladder 仍处 level 5/6 终态标记（`was_terminal` 防重复通知）；D-150 已撤销董事会 `LADDER_5` 批准（`board_request.revoke`，线上 `is_approved(LADDER_5)=False`），关闭 p99 快照 DSR 旁路；是否 unlock 阶梯待线上数据。 |
