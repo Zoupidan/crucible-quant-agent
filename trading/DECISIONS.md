@@ -5547,3 +5547,21 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 ① 副作用：回测整体崩溃的那一轮，定向 spec 也会被记一次前置失败；② `funding_crowding`、`session_open_drift`、`btc_lead_lag` 的 RedVerifier 前视扫描报「源码不可定位」，一直降级。
 ### 5. 回滚
 恢复 `evolution/hypothesis_registry.json.bak_d151_20261126_083250` 与 `backups/d151_20261126_083121`，代码回退 `d38164a`。
+
+## 113. D-152（2026-11-26）— 内建结构因子前视扫描回退：从 `factor_combo` 取源码（「源码不可定位」恒降级）
+
+**提交**：本地 `ee2698a` + `ef915c3`；VPS `a16a728`。
+**改动范围**：`trading/agent/worker_pipeline.py`（新增 `_builtin_factor_trees`，接入 `_factor_lookahead_check`）及对应测试。
+
+### 1. 裁定
+① **发现**：`worker_pipeline._factor_lookahead_check` 对内建结构因子（`_STRUCTURAL_NON_OHLCV_CATALOG` 中的 7 个，含 `funding_crowding`、`session_open_drift`、`btc_lead_lag` 等）恒报「源码不可定位」，前视检查对这些因子实际失效（即 D-151 §4 ②）。
+② **处置**：新增 `_builtin_factor_trees`，从 `factor_combo` 取因子本体及其直接调用的辅助函数做 AST 扫描；否决语义不变（检出违规仍否决，取不到源码仍按原路径降级）。
+③ **实测**：扫描结果 7 个内建结构因子 0 违规。
+### 2. 验收
+全量 1777 tests OK（skipped 13，expected failure 1）。上线：回滚 tag `d152-baseline`=`acf9642`；VPS `a16a728`，线上 md5 `1cc7528f494bcaad3b046d246584b21f`，已 `guard.grant`，备份 `backups/d152`；08:43 重启后三服务 active、无 Traceback。
+### 3. 明确不做
+不改 `signal_sandbox` 扫描器本身（修盲区需动它，本次不做）；不改终审底线与否决语义。
+### 4. 已知未闭合
+① 扫描器只对 `for` 循环变量做污点分析，下标以参数传入辅助函数的写法识别不了；② 外部序列（funding、跨标的等）与 K 线的时间对齐不在扫描覆盖内；③ 上述两项需改 `signal_sandbox`，留待后续独立条目。
+### 5. 回滚
+代码回退至 tag `d152-baseline`（`acf9642`）；VPS 恢复 `backups/d152` 后重启三服务。
