@@ -5585,3 +5585,28 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 代码回退 `c3c9d1f`；台账无数据迁移，无需恢复文件。
 ### 6. 线上验证
 闭环已跑通：cycle 18080 生成 2 条续测 spec；`hyp_f0e3128269`、`hyp_4bbcb2e134` 于 cycle 18082 达 3/3 前置失败转 `falsified`（原因 `prestage:未进入终审`）；随后 `hyp_e0cb5e0992`、`hyp_de0e1b7095` 接续测试各 1/1。09:22 实测 cycle 18084，台账 archived 14 / proposed 6 / falsified 2 / testing 2，validated 0。08:52 后无 Traceback、无回测故障；唯一可疑日志为 08:57 `ARK_FAST_RETRY` LLM 读超时（正常重试），故本次证伪不是 D-151 副作用所致；前视扫描「源码不可定位」0 次。09:23 清理备份，VPS 仅留 `backups/d153`（172K，原 5.5M）。
+
+## 115. D-154（2026-11-26）— 因子挖掘通道与定向假设去重（假设台账只在两组 funding 因子上换 tf 空转）
+
+**提交**：本地完成，未提交；待部署。设计稿 [`docs/DESIGN_factor_mining_D154.md`](../docs/DESIGN_factor_mining_D154.md)。
+**改动范围**：`trading/agent/{graph.py,hypothesis_registry.py,nodes/challenge.py,nodes/learn.py,nodes/strategy.py,trials_ledger.py}`、新模块 `trading/agent/factor_miner.py`、`trading/deploy/trading-agent.service`、新测试 `trading/tests/test_d154_*.py`、`trading/tests/test_red_team_full_code_adversarial.py`；`docs/claims_ledger.md` C-2026-11-26-10/11/12。
+
+### 1. 问题与证据
+① 40 条 falsified 中 37 条是两组 funding 因子换 tf 重测，Sharpe 中位数 -1.09——证伪在同一组合上反复发生，没有产生新信息。
+② 从知识到因子的通道断了：知识条目与研究主题无法落成可回测的新因子，定向 spec 只能在既有少数结构因子上打转。
+③ lv6 终态下主循环空转。
+④ `btc_lead_lag` 在 BTCUSDT 上评估时 IC 恒为 0（领先自身无意义）。
+
+### 2. 改动
+**D-154a 定向假设**：定向 spec 优先用假设自身 `factors`，按 `_factor_exists` 校验；无效时回退关键词映射；映射不到标 `data_gap`。`DIRECTED_WEIGHTS`/`TFS`/`MAX_FACTORS` 可配置。已证伪组合以 `combo_key` 归并为 `duplicate_of`（`mark_inherited_falsified`）；同组合跨 tf 证伪满 `COMBO_COOLDOWN_FALSIFIED=3` 次整体冷却（`combo_falsified_status`）。prestage 原因格式 `prestage:<门>@c<cycle>[sharpe,E,trades]`（`_prestage_detail`），取不到门写 `unknown_gate`。`trials_ledger` 每行带 `hyp_id`、`rationale`。`next_proposed` 加因子冷却（`FACTOR_COOLDOWN_K=5`）与 `COLD_QUOTA=30%`（冷门/新入池因子取自 `recent_pool_factors`）。trades=0 记 `invalid_trials`，累计 3 次标 `data_gap`。challenge 淘汰定向假设时打 `[HYP-DIRECTED-ELIM]` 并调 `record_discard`。unit 改为 `MemoryHigh=5G`、`MemoryMax=5500M`。
+**D-154b 因子挖掘**：`factor_miner.py` 两条通道——① LLM 通道每天 3 个名额（`miner_day.json`，不占 D-060 名额），流程为静态快拒 → `signal_sandbox.register` → 数值合理性检查，缺数据记 `data_gaps.json`；② `absorb_oss` 按确定性公式吸收开源因子库，幂等。shadow 只写 `signals_custom/_shadow/`，`recent_factors` 只返回 on 模式产物。`graph.factor_miner_tick`：lv6 时优先执行，每天一次摘要。LLM 角色 `factor_miner` 用 `deepseek-v4.1-flash`、档位 high。`btc_lead_lag` 属 `CROSS_ASSET_STRUCTURAL`，改在 `CROSS_ASSET_EVAL_SYMBOL`（默认 ETHUSDT）上评估。
+本地 shadow 实测：Alpha101 通过 21/22，Alpha158 9/9，加密结构因子 6/10（4 个缺 OI/清算/基差/盘口数据，记 data_gap）。Alpha191、Alpha360 未做：191 需截面数据或 VWAP，360 是特征不是信号。
+
+### 3. 开关与回退
+`FACTOR_MINER_MODE=off|shadow|on`，默认 `shadow`（非法值按 shadow，不入池）。回退：设 `FACTOR_MINER_MODE=off`（`factor_miner_tick` 直接返回、不导入模块）；代码级回退为还原本节改动文件，unit 内存限额一并还原。台账新增字段为追加式，无需数据迁移。
+
+### 4. 验收
+本地 `cd trading && py -3.11 -m unittest discover -s tests -q` → OK；`scripts/check_claims.py` 退出码 0。上线后观察：falsified 不再集中于同一组合换 tf；`data_gap` 与 `unknown_gate` 计数可见；shadow 摘要每天一次；`btc_lead_lag` IC 不再恒为 0；无 OOM。shadow 观察期满再评估切 on。
+
+### 5. 未改的禁区
+`optimize`/`control`/`worker_pipeline` 淘汰路径仍记 `unknown_gate`——这几处属禁区，未接入门名；worker 角色思考档位在禁区 `config.py` 中，未调整。

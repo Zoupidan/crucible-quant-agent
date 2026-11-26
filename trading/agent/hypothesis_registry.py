@@ -23,6 +23,7 @@ VALID_STATUSES = (
     "testing",
     "validated",
     "falsified",
+    "data_gap",
     "archived",
 )
 _STATUS_PRIORITY = {
@@ -31,8 +32,14 @@ _STATUS_PRIORITY = {
     "implementing": 2,
     "proposed": 3,
     "falsified": 4,
+    "data_gap": 4,
     "archived": 5,
 }
+# D-154 可配置项
+FACTOR_COOLDOWN_K = 5          # 因子在 falsified 中出现 ≥K 次 → 冷却，不能作主因子
+COLD_FACTOR_MAX_COUNT = 1      # 台账出现 ≤1 次视为冷门
+COLD_QUOTA = 0.30              # 每批提议至少 30% 用冷门/新入池因子
+COMBO_COOLDOWN_FALSIFIED = 3   # 同因子集合跨 tf 证伪满 3 次 → 整体冷却
 _BOTTLENECK_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "盈亏比塌陷": {
         "mechanism": "低盈亏比退场过早，需引入非对称宽止盈与状态过滤提升 Payoff",
@@ -160,6 +167,72 @@ def register_directed_spec(
     state_mod.write_json_atomic(p, items[-200:])
 
 
+_PRESTAGE_GATES = ("challenge", "optimize", "worker_pipeline", "control", "final_gate", "slot")
+_PRESTAGE_METRICS = ("sharpe", "oos_e", "net_expected_payoff", "oos_net_expected_payoff", "trades", "payoff_realized")
+
+
+def _tail_jsonl(p: Path, max_lines: int = 5000) -> List[Dict[str, Any]]:
+    try:
+        with open(p, encoding="utf-8") as f:
+            lines = f.readlines()[-max_lines:]
+    except OSError:
+        return []
+    out: List[Dict[str, Any]] = []
+    for ln in lines:
+        try:
+            import json as _json
+            r = _json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def _prestage_detail(spec_key: str, hyp_id: str = "") -> Tuple[str, Dict[str, Any]]:
+    """D-154: locate the eliminating gate + key metrics for a prestage failure.
+
+    Looks up trials_ledger discards (gate=stage, reason) and ledger rows (metrics) by
+    spec key or hyp_id. Missing gate → 'unknown_gate'; metrics kept whenever found.
+    """
+    gate = "unknown_gate"
+    metrics: Dict[str, Any] = {}
+    try:
+        import trials_ledger as _tl
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154 prestage detail: trials_ledger unavailable: %s", e)
+        return gate, metrics
+    sk = str(spec_key or "").strip()
+
+    def _hit(r: Dict[str, Any]) -> bool:
+        if hyp_id and str(r.get("hyp_id") or "") == hyp_id:
+            return True
+        k = str(r.get("key") or "")
+        return bool(sk) and (k == sk or (len(sk) >= 8 and (sk in k or k in sk) and bool(k)))
+
+    try:
+        for r in reversed(_tail_jsonl(Path(_tl.discards_path()))):
+            if _hit(r):
+                st = str(r.get("stage") or "").strip()
+                rs = str(r.get("reason") or "").strip()
+                low = (st + " " + rs).lower()
+                g = next((x for x in _PRESTAGE_GATES if x in low), st or "unknown_gate")
+                gate = f"{g}:{rs[:60]}" if rs else g
+                break
+        for r in reversed(_tail_jsonl(Path(_tl.ledger_path()))):
+            if _hit(r):
+                for k in _PRESTAGE_METRICS:
+                    v = _safe_float(r.get(k))
+                    if v is not None:
+                        metrics["E" if "payoff" in k and "realized" not in k else k] = round(v, 4)
+                if gate == "unknown_gate" and r.get("discard_reason"):
+                    gate = f"{r.get('stage') or 'unknown_gate'}:{str(r.get('discard_reason'))[:60]}"
+                break
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154 prestage detail lookup failed (gate=unknown_gate): %s", e)
+    return gate, metrics
+
+
 def _settle_directed_pending(
     final_ids: Set[str],
     cycle: int,
@@ -179,13 +252,16 @@ def _settle_directed_pending(
             continue
         done.add(hid)
         try:
+            gate, metrics = _prestage_detail(str(x.get("spec_key") or ""), hid)
+            mtxt = ",".join(f"{k}={v}" for k, v in metrics.items())
             res = record_trial_outcome(
                 hid,
                 passed=False,
-                reason=f"prestage:未进入终审(challenge/optimize/worker_pipeline/control淘汰)@c{_safe_int(x.get('cycle'))}",
+                reason=f"prestage:{gate}@c{_safe_int(x.get('cycle'))}" + (f"[{mtxt}]" if mtxt else ""),
                 cycle=cycle,
                 path=path,
                 match_factors=False,
+                trades=metrics.get("trades"),
             )
             booked += len(res)
         except Exception as e:  # noqa: BLE001
@@ -284,6 +360,10 @@ def _normalize_entry(raw: Dict[str, Any], default_cycle: int = 0) -> Dict[str, A
         "best_oos_e": _safe_float(raw.get("best_oos_e")),
         "falsified_reason": str(raw.get("falsified_reason") or "").strip()[:200],
         "signal_file": signal_file,
+        # D-154: inherited-falsification link, last tested tf, zero-activation counter
+        "duplicate_of": str(raw.get("duplicate_of") or "").strip()[:40],
+        "tested_tf": str(raw.get("tested_tf") or "").strip()[:12],
+        "invalid_trials": max(0, _safe_int(raw.get("invalid_trials"), 0)),
     }
 
 
@@ -596,10 +676,146 @@ def ingest_from_sources(
     return {"added": added, "total": len(reg)}
 
 
-def next_proposed(limit: int = 3, path: Optional[Union[str, Path]] = None) -> List[Dict[str, Any]]:
-    """Return top proposed hypotheses, prioritizing external research/worker with refs or data."""
+def recent_pool_factors() -> List[str]:
+    """D-154: newly pooled factors from factor_miner.recent_factors(); missing module → []."""
+    try:  # 按名动态加载：factor_miner 由并行任务提供，缺席时降级为 []
+        import importlib
+        factor_miner = importlib.import_module("factor_miner")
+    except ImportError:
+        return []
+    try:
+        return [str(f).strip() for f in (factor_miner.recent_factors() or []) if str(f).strip()]
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154 factor_miner.recent_factors failed (degrade to []): %s", e)
+        return []
+
+
+def factor_usage_counts(reg: Sequence[Dict[str, Any]]) -> Tuple[Dict[str, int], Dict[str, int]]:
+    """D-154: (falsified_count, total_count) per normalized factor stem over the registry."""
+    fals: Dict[str, int] = {}
+    total: Dict[str, int] = {}
+    for e in reg:
+        st = e.get("status")
+        if st == "archived":
+            continue
+        for f in factor_set_of(e):
+            total[f] = total.get(f, 0) + 1
+            if st == "falsified":
+                fals[f] = fals.get(f, 0) + 1
+    return fals, total
+
+
+def cooled_factors(reg: Sequence[Dict[str, Any]], k: Optional[int] = None) -> Set[str]:
+    kk = max(1, int(k if k is not None else FACTOR_COOLDOWN_K))
+    fals, _ = factor_usage_counts(reg)
+    return {f for f, n in fals.items() if n >= kk}
+
+
+def combo_key(factors: Iterable[str], tf: str = "") -> str:
+    """D-154: canonical test key = sorted normalized factor set + '@' + tf."""
+    fs = sorted({_factor_stem(f) for f in factors or () if _factor_stem(f)})
+    return "+".join(fs) + (f"@{str(tf).strip()}" if tf else "")
+
+
+def combo_falsified_status(
+    factors: Iterable[str],
+    tf: str = "",
+    path: Optional[Union[str, Path]] = None,
+    reg: Optional[Sequence[Dict[str, Any]]] = None,
+    exclude_id: str = "",
+) -> Dict[str, Any]:
+    """D-154: has this factor set (optionally @tf) already been falsified?
+
+    Rule: same set + same tf falsified once → duplicate on that tf; falsified on
+    ≥COMBO_COOLDOWN_FALSIFIED distinct tf/trials total → whole set cooled across tfs.
+    """
+    fs = frozenset(_factor_stem(f) for f in factors or () if _factor_stem(f))
+    out = {"blocked": False, "duplicate_of": "", "reason": "", "count": 0}
+    if not fs:
+        return out
+    items = list(reg) if reg is not None else load_registry(path=path)
+    hits = [e for e in items if e.get("status") == "falsified" and factor_set_of(e) == fs
+            and str(e.get("id") or "") != exclude_id]
+    out["count"] = len(hits)
+    if not hits:
+        return out
+    # legacy falsified entries lack tested_tf → treat as matching any tf (conservative)
+    same_tf = [e for e in hits if not str(e.get("tested_tf") or "") or (tf and str(e.get("tested_tf")) == tf)]
+    if len(hits) >= COMBO_COOLDOWN_FALSIFIED:
+        out.update(blocked=True, duplicate_of=str(hits[0].get("id") or ""),
+                   reason=f"combo_cooled:{combo_key(fs)} falsified×{len(hits)}")
+    elif same_tf:
+        out.update(blocked=True, duplicate_of=str(same_tf[0].get("id") or ""),
+                   reason=f"duplicate_of:{combo_key(fs, tf)}")
+    elif not tf:
+        out.update(blocked=True, duplicate_of=str(hits[0].get("id") or ""),
+                   reason=f"duplicate_of:{combo_key(fs)}")
+    return out
+
+
+def mark_inherited_falsified(
+    hyp_id: str,
+    duplicate_of: str,
+    reason: str,
+    cycle: int = 0,
+    path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """D-154: merge a hypothesis into an already-falsified combo without spending a backtest."""
+    return _set_status(hyp_id, "falsified", cycle=cycle, path=path,
+                       falsified_reason=f"inherited:{reason}"[:200], duplicate_of=str(duplicate_of or ""))
+
+
+def mark_data_gap(
+    hyp_id: str,
+    reason: str,
+    cycle: int = 0,
+    path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """D-154: hypothesis is untestable with current factors/data (not a falsification)."""
+    return _set_status(hyp_id, "data_gap", cycle=cycle, path=path, falsified_reason=f"data_gap:{reason}"[:200])
+
+
+def _set_status(hyp_id: str, status: str, cycle: int = 0,
+                path: Optional[Union[str, Path]] = None, **fields: Any) -> Optional[Dict[str, Any]]:
+    reg = load_registry(path=path)
+    target = None
+    for entry in reg:
+        if entry.get("id") == hyp_id:
+            entry["status"] = status
+            entry["updated_cycle"] = _safe_int(cycle, 0)
+            entry.update(fields)
+            target = entry
+            break
+    if target is not None:
+        save_registry(reg, path=path)
+    return target
+
+
+def next_proposed(limit: int = 3, path: Optional[Union[str, Path]] = None,
+                  new_factors: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+    """Return top proposed hypotheses.
+
+    D-154: hypotheses whose primary factor is cooled (falsified ≥K) are demoted to the
+    tail; ≥COLD_QUOTA of the batch is reserved for hypotheses using cold factors
+    (registry count ≤COLD_FACTOR_MAX_COUNT) or newly pooled factors.
+    """
     reg = load_registry(path=path)
     proposed = [e for e in reg if e.get("status") == "proposed"]
+    cooled = cooled_factors(reg)
+    _, total = factor_usage_counts(reg)
+    fresh = {_factor_stem(f) for f in (recent_pool_factors() if new_factors is None else new_factors)
+             if _factor_stem(f)}
+
+    def _primary(e: Dict[str, Any]) -> str:
+        fl = [_factor_stem(f) for f in (e.get("factors") or []) if _factor_stem(f)]
+        return fl[0] if fl else ""
+
+    def _is_cold(e: Dict[str, Any]) -> bool:
+        fs = factor_set_of(e)
+        return bool(fs) and any(f in fresh or total.get(f, 0) <= COLD_FACTOR_MAX_COUNT for f in fs)
+
+    def _is_cooled(e: Dict[str, Any]) -> bool:
+        return _primary(e) in cooled
 
     def _score(e: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
         src = str(e.get("source") or "").lower()
@@ -614,8 +830,26 @@ def next_proposed(limit: int = 3, path: Optional[Union[str, Path]] = None) -> Li
             _safe_int(e.get("created_cycle"), 0),
         )
 
+    lim = max(0, int(limit))
     proposed.sort(key=_score, reverse=True)
-    return proposed[: max(0, int(limit))]
+    # cooled primary factor → tail (stable)
+    proposed.sort(key=lambda e: 1 if _is_cooled(e) else 0)
+    if lim <= 0:
+        return []
+    cold = [e for e in proposed if _is_cold(e) and not _is_cooled(e)]
+    need = min(len(cold), -(-lim * int(round(COLD_QUOTA * 100)) // 100))  # ceil(lim*quota)
+    picked: List[Dict[str, Any]] = list(cold[:need])
+    ids = {id(e) for e in picked}
+    for e in proposed:
+        if len(picked) >= lim:
+            break
+        if id(e) not in ids:
+            picked.append(e)
+            ids.add(id(e))
+    # keep original priority order within the batch
+    order = {id(e): i for i, e in enumerate(proposed)}
+    picked.sort(key=lambda e: order[id(e)])
+    return picked
 
 
 def mark_implementing(
@@ -643,6 +877,7 @@ def mark_testing(
     cycle: int = 0,
     path: Optional[Union[str, Path]] = None,
     factors: Optional[Iterable[str]] = None,
+    tf: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Mark a hypothesis as testing and bind its compiled signal_file/factor stem.
 
@@ -658,6 +893,8 @@ def mark_testing(
         if entry.get("id") == hyp_id:
             entry["status"] = "testing"
             entry["updated_cycle"] = _safe_int(cycle, 0)
+            if tf:
+                entry["tested_tf"] = str(tf).strip()[:12]
             entry.setdefault("factors", [])
             if sig:
                 entry["signal_file"] = sig
@@ -689,6 +926,7 @@ def record_trial_outcome(
     falsify_after: int = 3,
     path: Optional[Union[str, Path]] = None,
     match_factors: bool = True,
+    trades: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Record a backtest/gate trial outcome against matching hypotheses.
 
@@ -733,6 +971,16 @@ def record_trial_outcome(
             if prev_best is None or oos_val > prev_best:
                 entry["best_oos_e"] = round(oos_val, 6)
 
+        _tr = _safe_float(trades)
+        if not passed and _tr is not None and _tr <= 0:
+            # D-154: zero activation = invalid spec / data gap, not a falsification
+            entry["trials"] = max(0, entry["trials"] - 1)
+            entry["invalid_trials"] = _safe_int(entry.get("invalid_trials"), 0) + 1
+            if entry["invalid_trials"] >= thr and entry.get("status") in ("proposed", "testing"):
+                entry["status"] = "data_gap"
+                entry["falsified_reason"] = f"data_gap:zero_activation×{entry['invalid_trials']} {reason}"[:200]
+            matched.append(entry)
+            continue
         if passed:
             entry["successes"] = _safe_int(entry.get("successes"), 0) + 1
             entry["status"] = "validated"

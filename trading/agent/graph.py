@@ -93,6 +93,35 @@ def relax_ladder_tick(state):
         return "ladder=failed:%s" % type(e).__name__
 
 
+def factor_miner_tick(state, ladder_note=""):
+    """D-154 接线：每轮收敛点（阶梯推进之后）按独立预算调用 factor_miner。
+
+    - `FACTOR_MINER_MODE=off` ⇒ 直接返回 ""，**不导入模块**（回退即设 off）；
+    - lv6 终态（note 以 `ladder=terminal` 开头）⇒ 挖掘提升为优先：当日名额未用完即本轮执行；
+      终态 note 改为**每日一次**摘要（不改 relax_ladder 状态机，只压缩 graph 侧重复刷屏）；
+    - 任何异常只 log.warning（fail-closed：不入池），不拖垮主循环。
+    """
+    m = str(os.environ.get("FACTOR_MINER_MODE", "shadow") or "shadow").strip().lower()
+    terminal = str(ladder_note or "").startswith("ladder=terminal")
+    if m == "off":
+        return ""
+    try:
+        import factor_miner as _fm
+        note = _fm.tick(state, terminal=terminal)
+        if terminal:
+            if _fm.lv6_digest_due():
+                s = _fm.daily_summary()
+                log.warning("放宽阶梯 lv6 终态（每日摘要）：搜索空间无解 → 已转向新因子挖掘[%s]："
+                            "%d 个候选 / %d 个通过 / %d 个数据缺口 / LLM 调用 %d",
+                            s["mode"], s["candidates"], s["passed"], s["gaps"], s["llm_calls"])
+            else:
+                log.debug("lv6 终态：今日摘要已出，本轮不重复")
+        return note
+    except Exception as e:              # noqa: BLE001 —— 挖掘不许拖垮主循环
+        log.warning("factor_miner 接线失败（%s: %s）⇒ 本轮不挖掘（不入池）", type(e).__name__, e)
+        return "miner=failed:%s" % type(e).__name__
+
+
 def step(state):
     """执行当前节点一步：run → 压缩摘要 → 滚动裁剪 → 落盘 → 移动到下一节点。"""
     name = state["node"]
@@ -123,6 +152,9 @@ def step(state):
         # D-129 写端：每轮 cycle 收敛点（evolve 返回后）驱动放宽阶梯。
         # 摘要里带一行 `ladder=...`，让"阶梯到底有没有在动"每天都看得见（D-115）。
         _ladder_note = relax_ladder_tick(state)
+        _miner_note = factor_miner_tick(state, _ladder_note)
+        if _miner_note:
+            _ladder_note = _ladder_note + "; " + _miner_note
         _prev = result.get("digest") or ""
         result = dict(result)
         result["digest"] = (_prev + "; " + _ladder_note) if _prev else _ladder_note

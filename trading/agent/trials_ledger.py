@@ -270,7 +270,7 @@ def record_results(results, cycle=None, stage="backtest", source="", universe_sy
             "cost_drag": cost_drag,
             "discarded": None,
             "discard_reason": None,
-            "source": source or None, "universe_symbols": (None if universe_symbols is None else sorted(str(s) for s in universe_symbols)),
+            "source": source or None, "universe_symbols": (None if universe_symbols is None else sorted(str(s) for s in universe_symbols)), "hyp_id": (str(r.get("hyp_id") or "").strip() or next((m.group(1) for m in (__import__("re").search(r"\[HYP-DIRECTED\]\s*(hyp_[0-9A-Za-z]+)", str(t or "")) for t in (r.get("rationale"), (r.get("spec") or {}).get("rationale") if isinstance(r.get("spec"), dict) else None, r.get("lineage"))) if m), None)), "rationale": (str(r.get("rationale") or ((r.get("spec") or {}).get("rationale") if isinstance(r.get("spec"), dict) else "") or "")[:200] or None),  # D-154：定向假设追溯（同行守恒行数）
         })
 
     d = ledger_dir()

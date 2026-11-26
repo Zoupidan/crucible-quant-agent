@@ -41,6 +41,9 @@ BUILTIN_STRUCTURAL_FACTORS = (
     "session_open_drift",
     "btc_lead_lag",
 )
+#: D-154：跨资产因子（对 BTCUSDT 自身恒为 0）须在非 BTC 标的上评估选择面
+CROSS_ASSET_STRUCTURAL = frozenset(("btc_lead_lag",))
+CROSS_ASSET_EVAL_SYMBOL = os.environ.get("CROSS_ASSET_EVAL_SYMBOL", "ETHUSDT")
 log = logging.getLogger("learn")
 
 
@@ -416,7 +419,8 @@ def refresh_selection_surface(names, tf: str = "15m",
     eval_total = 0
     for cand_tf, rows in bars_by_tf.items():
         try:
-            evals = fe.evaluate_registry_factors(rows, tf=cand_tf, factors=names)
+            # D-154：symbol 必须透传（此前恒用默认 BTCUSDT ⇒ 跨资产因子 IC≡0）
+            evals = fe.evaluate_registry_factors(rows, tf=cand_tf, factors=names, symbol=symbol)
         except TypeError:
             evals = fe.evaluate_registry_factors(rows, tf=cand_tf, factors=names)
         except Exception as e:  # noqa: BLE001
@@ -618,7 +622,18 @@ def digest_selection_surface(limit: int = 8,
     struct_added = 0
     if structural_todo:
         try:
-            s_res = refresh_selection_surface(structural_todo, tf="15m", tfs=tfs)
+            # D-154：btc_lead_lag 对 BTCUSDT 恒返回 0（factor_combo.btc_lead_lag：
+            # `if sym == "BTCUSDT": return [0.0]*n`），而选择面默认在 BTCUSDT 上评估
+            # ⇒ IC≡0 ⇒ 每轮必报「暂未入池」。这不是数据缺口，是评估标的错配：
+            # 跨资产因子必须在非 BTC 标的上评估（BTC 自身行情作为领先序列）。
+            _xs = [n for n in structural_todo if n in CROSS_ASSET_STRUCTURAL]
+            _own = [n for n in structural_todo if n not in CROSS_ASSET_STRUCTURAL]
+            s_res = refresh_selection_surface(_own, tf="15m", tfs=tfs) if _own else {"added": 0}
+            if _xs:
+                x_res = refresh_selection_surface(_xs, tf="15m", tfs=tfs, symbol=CROSS_ASSET_EVAL_SYMBOL)
+                s_res = {"added": int(s_res.get("added") or 0) + int(x_res.get("added") or 0),
+                         "error": s_res.get("error") or x_res.get("error"),
+                         "weak": list(s_res.get("weak") or []) + list(x_res.get("weak") or [])}
             struct_added = int(s_res.get("added") or 0)
             total_added += struct_added
             if s_res.get("error"):

@@ -42,6 +42,39 @@ TPY_GATE = float(VALIDATE_RULE.get("min_trades_per_year", 52))
 E_GATE = float(VALIDATE_RULE["min_expectancy_r"])
 
 
+def _hyp_tag(r):
+    """D-154：保留定向假设标签 `[HYP-DIRECTED] hyp_xxx: `，便于逐条追踪；无则空串。"""
+    try:
+        import hypothesis_registry as _hr
+        hid = _hr.extract_directed_hyp_id(r)
+    except Exception as e:  # noqa: BLE001
+        log.warning("challenge: hyp_id 解析失败: %s", e)
+        hid = ""
+    return f"[HYP-DIRECTED] {hid}: " if hid else ""
+
+
+def _log_directed_eliminated(cyc, candidates, improved, e_gate):
+    """D-154：定向假设候选在 challenge 未产出改进 → 记丢弃（stage=challenge）带 hyp_id 与指标。"""
+    try:
+        import hypothesis_registry as _hr
+        import trials_ledger as _tl
+    except Exception as e:  # noqa: BLE001
+        log.warning("challenge: 定向淘汰记账模块不可用: %s", e)
+        return 0
+    kept = {_vkey(b) for b in improved or []}
+    n = 0
+    for c in candidates or []:
+        hid = _hr.extract_directed_hyp_id(c)
+        if not hid or _vkey(c) in kept:
+            continue
+        why = (f"challenge:hyp_id={hid} sharpe={c.get('sharpe')} E={_expected_payoff(c)} "
+               f"trades={c.get('trades')} e_gate={e_gate}")
+        log.info("[HYP-DIRECTED-ELIM] cycle=%s %s", cyc, why)
+        if _tl.record_discard(cyc, _tl.key_of(c), why, stage="challenge"):
+            n += 1
+    return n
+
+
 def _e_gate():
     """E 门阈值的**运行时生效值**。
 
@@ -568,6 +601,8 @@ def run(state, ctx):
             "challenge 漏斗台账写入失败，本轮判据计数不可用：cycle=%s err=%s: %s",
             cyc, type(_exc).__name__, _exc)
 
+    _log_directed_eliminated(cyc, candidates, improved, _e_gate_now)
+
     # 把更优变体写回候选文件（下一轮 strategy 继承，进入种群竞争）
     if improved:
         path = D_STRATEGIES / f"c{cyc:03d}.json"
@@ -578,7 +613,7 @@ def run(state, ctx):
         for b in improved:
             spec = {"template": b["template"], "symbol": b["symbol"],
                     "tf": b.get("tf", "15m"), "params": b["params"],
-                    "rationale": f"反问应答@{b['symbol']}: 胜率{b.get('win_rate', 0):.0%} 盈亏比{b.get('profit_factor', 0)}"}
+                    "rationale": _hyp_tag(b) + f"反问应答@{b['symbol']}: 胜率{b.get('win_rate', 0):.0%} 盈亏比{b.get('profit_factor', 0)}"}
             if spec not in specs:
                 specs.append(spec)
                 injected += 1
@@ -604,7 +639,7 @@ def run(state, ctx):
                 "symbol": b.get("symbol", "BTCUSDT"),
                 "tf": b.get("tf", "15m"),
                 "params": b["params"],
-                "rationale": f"反问应答@{b.get('symbol', 'BTCUSDT')}: 胜率{b.get('win_rate', 0):.0%} 盈亏比{b.get('profit_factor', 0)}",
+                "rationale": _hyp_tag(b) + f"反问应答@{b.get('symbol', 'BTCUSDT')}: 胜率{b.get('win_rate', 0):.0%} 盈亏比{b.get('profit_factor', 0)}",
             }
             ent = population.entry(spec, b, lineage=f"challenge_c{cyc:03d}", status="candidate", cycle=cyc)
             population.upsert(pop, ent)

@@ -2794,6 +2794,36 @@ MAX_DIRECTED_SPECS_PER_CYCLE = 2
 DIRECTED_FALSIFY_AFTER = 3
 
 
+# D-154：定向 spec 权重与 tf 可配置（主因子权重在前，按因子数截取）
+DIRECTED_WEIGHTS: Tuple[float, ...] = (0.6, 0.4, 0.3, 0.2)
+DIRECTED_TFS: Tuple[str, ...] = ("1h", "15m", "4h")
+DIRECTED_MAX_FACTORS = 3
+
+
+def _factor_exists(name: str) -> bool:
+    """D-154：因子在结构内置集 / SIGNALS / signals_custom 注册表中真实存在（复用 factor_combo 按名查表）。"""
+    n = str(name or "").strip()
+    if not n:
+        return False
+    if n in _STRUCTURAL_BUILTIN_FACTORS:
+        return True
+    try:
+        import factor_combo as _fc
+        return _fc._load_factor_function(n) is not None
+    except Exception as e:  # noqa: BLE001
+        log.warning("directed_hypothesis: 因子存在性校验失败 %s: %s", n, e)
+        return False
+
+
+def _own_hypothesis_factors(hyp: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for f in hyp.get("factors") or []:
+        s = str(f or "").strip().split("@", 1)[0]
+        if s and s not in out and _factor_exists(s):
+            out.append(s)
+    return out[:DIRECTED_MAX_FACTORS]
+
+
 def _map_hypothesis_factors(hyp: Dict[str, Any]) -> List[str]:
     text = " " + " ".join(
         str(hyp.get(k) or "") for k in ("topic", "mechanism", "title", "summary")
@@ -2802,6 +2832,18 @@ def _map_hypothesis_factors(hyp: Dict[str, Any]) -> List[str]:
         if any(kw in text for kw in kws):
             return [f for f in facs if f in _STRUCTURAL_BUILTIN_FACTORS]
     return []
+
+
+def _resolve_hypothesis_factors(hyp: Dict[str, Any]) -> Tuple[List[str], str]:
+    """D-154：优先假设自身 factors（校验存在）；为空/无效才退回关键词映射。返回 (factors, source)。"""
+    own = _own_hypothesis_factors(hyp)
+    if len(own) >= 2:
+        return own, "own"
+    if own and len(own) == 1:
+        mapped = [f for f in _map_hypothesis_factors(hyp) if f != own[0]]
+        if mapped:
+            return [own[0], mapped[0]], "own+map"
+    return _map_hypothesis_factors(hyp), "keyword"
 
 
 def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_PER_CYCLE,
@@ -2818,7 +2860,7 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
         proposed = _hr.next_proposed(limit=10, path=registry_path)
     except Exception as e:  # noqa: BLE001
         return _degrade("directed_hypothesis", e, "no_directed_specs", [])
-    tfs = [t for t in ("1h", "15m", "4h") if t in CRYPTO_TFS] or list(CRYPTO_TFS)
+    tfs = [t for t in DIRECTED_TFS if t in CRYPTO_TFS] or list(CRYPTO_TFS)
     out: List[Dict[str, Any]] = []
     # D-153：续测——testing 且 failures<阈值者优先（按 updated_cycle 从旧到新轮换），其后 proposed。
     # D-151 _busy 只拦"另一条假设"占用同一因子集合，不拦假设自身续测。
@@ -2843,28 +2885,52 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
             break
         hid = str(hyp.get("id") or "")
         if is_retest:
-            facs = [str(f) for f in (hyp.get("factors") or []) if str(f) in _STRUCTURAL_BUILTIN_FACTORS]
+            facs = _own_hypothesis_factors(hyp)
+            src = "own"
         else:
-            facs = _map_hypothesis_factors(hyp)
+            facs, src = _resolve_hypothesis_factors(hyp)
         if len(facs) < 2:
             if not is_retest:
                 unmapped.append(hid)
+                try:  # D-154：映射不到有效组合 → data_gap（不可测），不硬塞 funding 对
+                    _hr.mark_data_gap(hid, "no_valid_factor_combo", cycle=cycle, path=registry_path)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("directed_hypothesis: mark_data_gap failed for %s: %s", hid, e)
             continue
-        fa, fb = facs[0], facs[1]
-        _fs = frozenset({fa.lower(), fb.lower()})
+        _fs = frozenset(f.lower() for f in facs)
         _owner = _busy.get(_fs)
         if _owner is not None and _owner != hid:
             continue
+        # D-154：tf 优先取假设 target_tfs 中可用者，否则轮换 DIRECTED_TFS
+        _ttf = [t for t in (hyp.get("target_tfs") or []) if t in tfs]
+        tf_sel = _ttf[len(out) % len(_ttf)] if _ttf else tfs[len(out) % len(tfs)]
+        if not is_retest:
+            # D-154：同因子集合(+tf)已证伪 → 继承证伪，不消耗回测
+            try:
+                _dup = _hr.combo_falsified_status(facs, tf_sel, path=registry_path, exclude_id=hid)
+            except Exception as e:  # noqa: BLE001
+                log.warning("directed_hypothesis: combo dedupe failed for %s: %s", hid, e)
+                _dup = {}
+            if _dup.get("blocked"):
+                try:
+                    _hr.mark_inherited_falsified(hid, _dup.get("duplicate_of", ""), _dup.get("reason", ""),
+                                                 cycle=cycle, path=registry_path)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("directed_hypothesis: inherit falsified failed for %s: %s", hid, e)
+                log.info("directed_hypothesis: %s 合并为 %s (%s)，跳过回测", hid, _dup.get("duplicate_of"), _dup.get("reason"))
+                continue
         if _owner is None:
             _busy[_fs] = hid
+        _w = list(DIRECTED_WEIGHTS[:len(facs)]) or [1.0]
+        _ws = sum(_w) or 1.0
         prop = {
             "template": "factor_combo",
             "symbol": "BTCUSDT",
-            "tf": tfs[len(out) % len(tfs)],
+            "tf": tf_sel,
             "params": {
                 "factors": [
-                    {"name": fa, "weight": 0.6, "direction": 1, "params": {}},
-                    {"name": fb, "weight": 0.4, "direction": 1, "params": {}},
+                    {"name": f, "weight": round(w / _ws, 4), "direction": 1, "params": {}}
+                    for f, w in zip(facs, _w)
                 ],
                 "method": "weighted_score",
                 "score_threshold": 0.65,
@@ -2882,14 +2948,15 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
         if not norm_s:
             continue
         try:
-            _hr.mark_testing(hyp.get("id"), cycle=cycle, path=registry_path, factors=[fa, fb])
+            _hr.mark_testing(hyp.get("id"), cycle=cycle, path=registry_path, factors=list(facs), tf=tf_sel)
         except Exception as e:  # noqa: BLE001
             log.warning("directed_hypothesis: mark_testing failed for %s: %s", hyp.get("id"), e)
             continue
         out.append(norm_s)
         # D-151：登记待结算；未进入终审者在 evolve→sync_cycle 计前置淘汰失败（按 id）
         try:
-            _hr.register_directed_spec(hyp.get("id"), cycle=cycle, path=registry_path)
+            _hr.register_directed_spec(hyp.get("id"), cycle=cycle, path=registry_path,
+                                       spec_key=spec_key(norm_s))
         except Exception as e:  # noqa: BLE001
             log.warning("directed_hypothesis: register_directed_spec failed for %s: %s", hyp.get("id"), e)
     if unmapped:

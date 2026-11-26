@@ -65,7 +65,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | 模块 | 行数 | 职责 | 禁区 |
 |---|---|---|---|
 | `main.py` | 367 | systemd 主入口、信号处理、周期睡眠控制与主循环驱动 | 否 |
-| `graph.py` | 160 | State Graph 调度器、未知节点闭包守卫、`prune_guard` 与阶梯钩子 | 否 |
+| `graph.py` | 192 | State Graph 调度器、未知节点闭包守卫、`prune_guard` 与阶梯钩子；D-154 `factor_miner_tick`（lv6 优先、每日一次摘要，`FACTOR_MINER_MODE=off` 不导入） | 否 |
 | `config.py` | 1024 | 全局常量/环境读取真源：`CODE_VERSION`、`CRYPTO_TFS`、`FORBIDDEN_FILES`、`ROLE_REASONING_EFFORT`、`VALIDATE_RULE` | **是** |
 | `state.py` | 242 | `state.json` 原子读写、滚动摘要防 Context 爆炸（含短摘要短路辅助） | 否 |
 | `data.py` | 847 | Binance USDT-M / Spot 增量 K 线缓存与 `window_rows(tf)` 窗口真源 | 否 |
@@ -74,7 +74,8 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | `universe_regen.py` | 249 | 宇宙 1d 日线与排程临近过期时的自动刷新/重生成（闸门 7） | 否 |
 | `backtest_lib.py` | 3113 | 纯标准库向量化/有状态回测内核（v5.0/v5.1：`locked_dir`、`pos_trace`、ATR 自适应出场、DSR/CPCV/Walk-Forward/排列检验、3 级 CAS 缓存） | **是** |
 | `factor_combo.py` | 2275 | 多因子组合引擎（因子评估、`weighted_score`/`consensus` 融合与沙箱调用；D-143/D-145 结构因子 + `event_gate`；D-146 流因子可见降级与 `flow_factor_coverage()`） | 否 |
-| `hypothesis_registry.py` | 835 | D-145 假设台账：摄入 research_briefs/worker_hypotheses/audit 瓶颈，proposed→implementing→testing→validated/falsified 状态机；D-151 `register_directed_spec`/`_settle_directed_pending`（定向 spec 未进终审记前置失败）、`factor_set_of` 因子集合去重、`record_trial_outcome(match_factors=)`；D-153 testing 续测由 `strategy._directed_hypothesis_specs` 驱动 | 否 |
+| `hypothesis_registry.py` | 1221 | D-145 假设台账：摄入 research_briefs/worker_hypotheses/audit 瓶颈，proposed→implementing→testing→validated/falsified 状态机；D-151 `register_directed_spec`/`_settle_directed_pending`（定向 spec 未进终审记前置失败）、`factor_set_of` 因子集合去重、`record_trial_outcome(match_factors=)`；D-153 testing 续测由 `strategy._directed_hypothesis_specs` 驱动；D-154 `combo_key`/`combo_falsified_status`（跨 tf 证伪 3 次冷却）/`mark_inherited_falsified`（duplicate_of）/`_prestage_detail`（`prestage:<门>@c<cycle>[...]`）/`recent_pool_factors`（COLD_QUOTA）、`data_gap` 状态 | 否 |
+| `factor_miner.py` | 888 | D-154 因子挖掘：LLM 通道（每日 3 名额 `miner_day.json`，静态快拒→`signal_sandbox.register`→数值合理性，缺数据记 `data_gaps.json`）与 `absorb_oss`（确定性公式、幂等）；`FACTOR_MINER_MODE` off/shadow/on（默认 shadow，只写 `signals_custom/_shadow/`）；`recent_factors` 仅返回 on 模式产物 | 否 |
 | `portfolio_engine.py` | 401 | D-145 组合引擎：相关矩阵、正交选择（\|ρ\|<0.50）、反波动率加权，写 `evolution/portfolio_report.json` | 否 |
 | `tg_ceo_bridge.py` | 1529 | D-141 Telegram CEO 双向桥（`trading-tg-ceo.service`）：zone_proposal 裁定、近 6h 上下文、假设/组合摘要 | 否 |
 | `factor_eval.py` | 1337 | 因子库批量 IC / 相关性与活跃度评估（配合 `factor-eval-refresh.timer` 刷新） | 否 |
@@ -94,7 +95,7 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 | `regime_eval.py` | 948 | 行情状态（Regime）条件内期望与样本充分性侧车计算 | 否 |
 | `dsr_effective.py` | 200 | D-147 DSR 有效 N（去标的唯一结构簇数，下限 2500）与分层 V（(template,tf) 层内去均值 MAD，下限 max(0.5/years,0.5)），`[DSR-D147]` 新旧口径并列日志 | 否 |
 | `pooled_evidence.py` | 143 | D-149b 簇级证据合并：同 `structure_key` 全部成员过六项底线后等权合并日收益，按 D-147 N/V 算 DSR + 统一分块循环置换（0.02），作为 `_final_gate` 额外晋升路径，`[POOLED-D149]` 日志 | 否 |
-| `trials_ledger.py` | 868 | Welford 在线试验台账、`var_trials` 实测估算、日聚合与 DSR 统计输入 | 否 |
+| `trials_ledger.py` | 868 | Welford 在线试验台账、`var_trials` 实测估算、日聚合与 DSR 统计输入；D-154 每行带 `hyp_id`/`rationale` | 否 |
 | `combo_structure.py` | 467 | 因子组合结构合规扫描、去重与结构可信度先验 | 否 |
 | `lifespan_window.py` | 276 | D-056 策略寿命/频次映射诊断窗口单一真源 | 否 |
 | `template_breaker.py` | 241 | 失效模板家族运行期机械熔断与冷却管理 | 否 |
@@ -136,12 +137,12 @@ learn → knowledge → strategy → backtest → analyze → challenge → opti
 
 | 节点 | 行数 | 核心职责 | 禁区 |
 |---|---|---|---|
-| `learn.py` | 1319 | 向 LLM 学习新微观结构因子概念、做去重后沉淀候选因子卡片/采购队列 | 否 |
+| `learn.py` | 1334 | 向 LLM 学习新微观结构因子概念、做去重后沉淀候选因子卡片/采购队列；D-154 `CROSS_ASSET_STRUCTURAL`（`btc_lead_lag` 改在 `CROSS_ASSET_EVAL_SYMBOL`=ETHUSDT 评估） | 否 |
 | `knowledge.py` | 771 | 编译 `knowledge/entries/*.json` 为结构化 `library.md` 与 `factor_library.md` | 否 |
 | `strategy.py` | 3181 | 多路策略提案（`4_worker_pipeline` / 知识库 / 种群变异 / `15m+factor_consensus` 烧透避让与引导） | 否 |
 | `backtest.py` | 494 | 拉起隔离 `worker.py` 子进程并发回测并落盘指标与 `regime_eval` 侧车 | 否 |
 | `analyze.py` | 729 | 归因分析本轮样本表现、更新 `lessons.json` 与短摘要短路检测 | 否 |
-| `challenge.py` | 618 | 对胜出候选执行进出场假设反问、结构扫描及条件内前置门检 | 否 |
+| `challenge.py` | 653 | 对胜出候选执行进出场假设反问、结构扫描及条件内前置门检；D-154 `[HYP-DIRECTED-ELIM]` + `record_discard` | 否 |
 | `optimize.py` | 845 | 权重二次微调、ATR 自适应出场原型比较与 ±15% 参数孤岛稳健性检验 | **是** |
 | `control.py` | 149 | 参数邻域平滑对照组验证（证伪刀锋式过拟合） | **是** |
 | `evolve.py` | 629 | 种群管理主入口（串联裁决/终审/种群刷新/在位升级） | **是** |

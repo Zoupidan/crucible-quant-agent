@@ -7264,3 +7264,16 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **上线**：08:52 重启后三服务 active、无 Traceback、无回测故障（仅 08:57 一次 `ARK_FAST_RETRY` 读超时，正常重试）；cycle 18080 生成 2 条续测 spec，`hyp_f0e3128269`/`hyp_4bbcb2e134` 于 cycle 18082 达 3/3 前置失败转 `falsified`（`prestage:未进入终审`），非 D-151 副作用；09:22 cycle 18084 台账 archived 14 / proposed 6 / falsified 2 / testing 2，validated 0；「源码不可定位」0 次。
 - **回滚点**：代码回退 `c3c9d1f`。
 - **风险/未闭合**：瓶颈类 proposed 仍无出口；回测整体崩溃的一轮也会记前置失败（D-151 遗留）。
+
+
+---
+
+## [2026-11-26] D-154 假设台账在两组 funding 因子上换 tf 空转、知识到因子通道断开
+
+- **现象/根因**：40 条 falsified 中 37 条为两组 funding 因子换 tf 重测（Sharpe 中位数 -1.09）；定向 spec 无法使用新因子，知识→因子通道断开；lv6 终态空转；`btc_lead_lag` 在 BTCUSDT 上评估 IC 恒 0。
+- **修法**：D-154a——定向 spec 优先用假设自身 factors（`_factor_exists` 校验，回退关键词映射，否则 `data_gap`）；`combo_key` 归并已证伪组合、跨 tf 3 次冷却；`_prestage_detail` 记 `prestage:<门>@c<cycle>[...]`/`unknown_gate`；trials_ledger 带 `hyp_id`/`rationale`；因子冷却 K=5 + `COLD_QUOTA` 30%；trades=0 三次标 `data_gap`；challenge `[HYP-DIRECTED-ELIM]` + `record_discard`；unit `MemoryHigh=5G`/`MemoryMax=5500M`。D-154b——新模块 [`factor_miner.py`](../trading/agent/factor_miner.py)（LLM 通道每日 3 名额 + `absorb_oss` 幂等吸收），`graph.factor_miner_tick` lv6 优先；`btc_lead_lag` 改 ETHUSDT 评估。详见 DECISIONS §115。
+- **开关**：`FACTOR_MINER_MODE` 默认 shadow（只写 `signals_custom/_shadow/`）。
+- **验收**：全量 `unittest discover` OK；本地 shadow：Alpha101 21/22、Alpha158 9/9、加密结构 6/10（4 缺数据）；`check_claims.py` 退出码 0（C-2026-11-26-10/11/12）。
+- **提交**：本地未提交；待部署。
+- **回滚点**：`FACTOR_MINER_MODE=off`；代码回退本次改动文件。
+- **风险/未闭合**：禁区 optimize/control/worker_pipeline 淘汰仍记 `unknown_gate`；worker 思考档位（禁区 config.py）未调；Alpha191/360 未做；线上效果未观测。

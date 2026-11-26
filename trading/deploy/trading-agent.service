@@ -12,8 +12,10 @@ ExecStart=/usr/bin/python3 /home/ubuntu/trading/agent/main.py
 Restart=always
 RestartSec=10
 SyslogIdentifier=trading-agent
-# 资源保护（4G 内存服务器）
-MemoryMax=1G
+# 资源保护：与线上 JP-Osaka 实际生效值同步（2026-11-26 实测）
+# MemoryHigh 软限触发回收节流，MemoryMax 硬限触发 OOM kill
+MemoryHigh=5G
+MemoryMax=5500M
 Nice=5
 
 [Install]

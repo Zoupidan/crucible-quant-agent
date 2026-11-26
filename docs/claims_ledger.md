@@ -2503,3 +2503,40 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：agent/nodes/strategy.py:3169#074b53e2
 - **链**：972c4d067887
+
+---
+
+### C-2026-11-26-10
+- **结论**：D-154 在 `trading/agent/nodes/strategy.py` 与 `trading/agent/nodes/learn.py` 插入代码，使四处既有锚点纯位移、内容逐字未变：C-2026-09-30-07 的唯一 `max_combos=8` 调用行 → 第 3236 行；C-2026-09-30-13 的 `normalize_entry_params` 定义 → 第 1058 行、digest 的 `params_note` 播报 → 第 1315 行；C-2026-10-02-56 的 `daily_audit.json` 唯一活消费读取 → 第 1009 行。四条原结论语义仍成立；旧条目一字未改，按 D-119 登记现址。
+- **类型**：事实
+- **四关**：① 消费方——已过（新锚点由 `check_claims.verified_anchor_map` 消费）；② 普查——已过（四个指纹各在文件内全文复算，均唯一命中；`strategy.py` grep `max_combos=8` 共 3 处，第 1525、1595 行为注释，仅第 3236 行为调用）；③ 数据有效性——已过（写入前当场复算 sha1(line.strip())[:8] 并 assert 等于原指纹）；④ 测试即规格——已过（链值由 `check_claims.chain_of` 计算，核查器复跑）。
+- **证据**：`check_claims.py` 报 strategy.py 第 1968 行、learn.py 第 140/714/103 行漂移；现址行内容分别为 `combos = _synthesize_factor_combos(state, max_combos=8)`、`def normalize_entry_params(raw: Any) -> tuple:`、`params_note = (f"，params规整 {params_repaired} 处"`、`audit = read_json(D_EVOLUTION / "daily_audit.json", [])`。
+- **反证搜索**：若 D-154 新增第二处 `max_combos=8` 调用、改写 `normalize_entry_params` 语义、或让 `daily_audit.json` 不再进入研究主题 prompt，则对应结论不成立——grep 与读码均未见；再改码导致位移时按同规格追加。
+- **状态**：生效中
+- **锚点**：agent/nodes/strategy.py:3236#074b53e2，agent/nodes/learn.py:1058#e8e9a2b6，agent/nodes/learn.py:1315#127b0e70，agent/nodes/learn.py:1009#13fdf82a
+- **链**：bd5ed27d29f2
+
+---
+
+### C-2026-11-26-11
+- **结论**：D-154 在 `trading/agent/trials_ledger.py` 第 273 行（`record_results` 落盘字典的 `source` 行）**同行追加** `hyp_id` 与 `rationale` 两个字段（为守恒行数写在同一行），行内容变化致 C-2026-09-30-16 的 `source` 落盘锚点指纹失效（无同指纹行可重锚）。`"source": source or None` 仍在该行原样落盘，原结论「`source` 取值为 `"c"+cycle`、加进去重键不增信息」不受新增字段影响，仍成立；按 D-150 显式撤回旧锚点并登记新锚点。
+- **类型**：事实
+- **四关**：① 消费方——已过（新锚点由 `check_claims.retraction_map` 消费；新增 `hyp_id`/`rationale` 字段不进入去重键与 `n_trials` 计算）；② 普查——已过（`git diff HEAD -- trading/agent/trials_ledger.py` 全文仅此 1 行改动）；③ 数据有效性——已过（写入前当场复算新锚点指纹，并 assert 该行仍含 `"source": source or None`）；④ 测试即规格——已过（链值由 `check_claims.chain_of` 计算，核查器复跑）。
+- **证据**：`check_claims.py` 报 trials_ledger.py 第 273 行记录 a7b59dcb、实际 d7f0482f；diff 显示该行仅在尾部追加 `"hyp_id": ...` 与 `"rationale": ...`。
+- **反证搜索**：若 D-154 把 `hyp_id`/`rationale` 加入去重键或改动 `source` 取值，则原结论需重述——读码未见；再改码时按同规格追加。
+- **撤回**：C-2026-09-30-16 agent/trials_ledger.py:273#a7b59dcb ⇒ agent/trials_ledger.py:273#d7f0482f
+- **状态**：生效中
+- **锚点**：agent/trials_ledger.py:273#d7f0482f
+- **链**：10e05ffcbd83
+
+---
+
+### C-2026-11-26-12
+- **结论**：D-154 本地完成、待部署：`FACTOR_MINER_MODE` 默认 `shadow`（`off` 时 `factor_miner_tick` 直接返回、不导入模块，即回退开关）；同因子集合跨 tf 证伪满 `COMBO_COOLDOWN_FALSIFIED=3` 次整体冷却；`btc_lead_lag` 改在 `CROSS_ASSET_EVAL_SYMBOL`（默认 ETHUSDT）上评估；定向假设淘汰在 challenge 节点打 `[HYP-DIRECTED-ELIM]` 日志。线上效果未观测。
+- **类型**：事实
+- **四关**：① 消费方——已过（`graph.py` 的 `factor_miner_tick` 与 `factor_miner.py` 的模式解析两处读 `FACTOR_MINER_MODE`，均默认 shadow）；② 普查——已过（全仓 grep `FACTOR_MINER_MODE` 仅 graph.py / factor_miner.py / 测试命中）；③ 数据有效性——已过（锚点指纹当场复算）；④ 测试即规格——已过（`tests/test_d154_*.py` 覆盖 shadow/on/off 与 ETHUSDT 评估，全量 unittest OK）。
+- **证据**：本地 `cd trading && py -3.11 -m unittest discover -s tests -q` → OK；锚点见下。
+- **反证搜索**：若部署环境设置了 `FACTOR_MINER_MODE=on` 或 config 覆盖默认值，则「默认 shadow」不成立；线上实跑前不得把本地 shadow 通过率陈述为线上结果。
+- **状态**：生效中
+- **锚点**：agent/hypothesis_registry.py:42#43fa7de6，agent/graph.py:104#88f5f196，agent/factor_miner.py:54#88f5f196，agent/nodes/learn.py:46#e4ea4fbd，agent/nodes/challenge.py:72#9154a3a3
+- **链**：4957c307477a

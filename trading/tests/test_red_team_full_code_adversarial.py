@@ -1146,6 +1146,7 @@ class TestD006PureStdlib(unittest.TestCase):
             # D-128（2026-11-02）：放宽阶梯 —— 第一方纯标准库模块，由 universe /
             #   nodes/evolve_gate / nodes/evolve 三个消费点引用（已上膛，见 CONSUMPTION_POINTS）。
             "relax_ladder",
+            "factor_miner",  # D-154 新建本地模块（纯标准库）
             # D134（2026-11-10）：五通道统一工单账本 —— 第一方纯标准库模块，由 main.py
             #   启动恢复消费点引用（TICKETS_ENABLED!=0 时 resume_all）。非标准库导入仅
             #   state（已在册），其余 copy/hashlib/json/logging/os/time/uuid/datetime 全 stdlib。
