@@ -2540,3 +2540,27 @@ MULTI 的择址规则显式声明：有函数名提示的按**函数名**定位�
 - **状态**：生效中
 - **锚点**：agent/hypothesis_registry.py:42#43fa7de6，agent/graph.py:104#88f5f196，agent/factor_miner.py:54#88f5f196，agent/nodes/learn.py:46#e4ea4fbd，agent/nodes/challenge.py:72#9154a3a3
 - **链**：4957c307477a
+
+---
+
+### C-2026-11-26-13
+- **结论**：D-154c 在 `nodes/strategy.py`（定向 spec 兜底选因子、单因子趋势门）与 `nodes/learn.py`（研究简报提示词注入可用因子清单、brief 透传 `factors`）插入代码，使 C-2026-11-26-10 登记的 4 个锚点行号位移；四行内容未改、仍在原文件，原结论（`max_combos=8` 调用、`normalize_entry_params` 签名、params 规整提示、`daily_audit.json` 读入）照旧成立，按同规格重锚。
+- **类型**：事实
+- **四关**：① 消费方——已过（锚点仅由 `check_claims` 消费）；② 普查——已过（按指纹全文件搜索，每个指纹命中位置即新锚点）；③ 数据有效性——已过（指纹当场由 `line_fp` 同算法复算）；④ 测试即规格——已过（核查器复跑）。
+- **证据**：`check_claims.py` 报 strategy.py:1968、learn.py:140/714/103 漂移（C-2026-09-30-07/13、C-2026-10-02-56）；按原指纹在现文件中重新定位。
+- **反证搜索**：若这些行内容被改写（指纹不再命中）则需重新取证而非重锚——本次指纹全部原样命中。
+- **状态**：生效中
+- **锚点**：agent/nodes/strategy.py:3246#074b53e2，agent/nodes/learn.py:1068#e8e9a2b6，agent/nodes/learn.py:1325#127b0e70，agent/nodes/learn.py:1019#13fdf82a
+- **链**：d691e7d6b4df
+
+---
+
+### C-2026-11-26-14
+- **结论**：D-154c 本地完成、待部署：① 开源确定性吸收改由独立开关 `FACTOR_MINER_OSS_MODE`（默认 on）控制，LLM 通道仍由 `FACTOR_MINER_MODE`（默认 shadow）控制，两者均 off 时 `factor_miner_tick` 不导入模块；`recent_factors()` 按通道各自开关返回 on 入池产物。② `ingest_from_sources` 对每条新 proposed 假设（research_briefs/chat_search、worker、audit_bottleneck）用 `assign_factors` 填入主池真实因子，挑不到即入库为 `data_gap:no_valid_factor_combo@ingest`，生成时按 `COLD_QUOTA` 强制冷门/新入池占比。③ `revive_data_gaps` 每轮最多复活 `HYP_DATA_GAP_REVIVE_N`（默认 4）条 no_valid_factor_combo。④ proposed=testing=0 时 `seed_starvation` 至少生成 2 条单因子/因子+trend_up 定向假设，tf 轮换。线上效果未观测。
+- **类型**：事实
+- **四关**：① 消费方——已过（`sync_cycle` 调 revive/seed，`learn.refresh_research_briefs` 调 `ingest_from_sources` 与 `prompt_factor_block`，`strategy._directed_hypothesis_specs` 消费 `gate`/`pick_factors_for`）；② 普查——已过（全仓 grep `FACTOR_MINER_OSS_MODE` 仅 factor_miner.py/graph.py/测试；假设写入口仅 `ingest_from_sources` 与新增 `seed_starvation`；worker 假设由禁区 `worker_pipeline.py` 写 `worker_hypotheses.json`，未改该文件，在下游 ingest 处补 factors）；③ 数据有效性——已过（锚点指纹当场复算）；④ 测试即规格——已过（`tests/test_d154c_factor_fill.py` 11 例 + 全量 unittest）。
+- **证据**：`cd trading && py -3.11 -m unittest discover -s tests -q` → OK；锚点见下。
+- **反证搜索**：若部署环境把 `FACTOR_MINER_OSS_MODE` 设为 shadow/off，则「开源因子默认入池」不成立；若主池 registry 为空且无结构因子，兜底会全部落 data_gap。
+- **状态**：生效中
+- **锚点**：agent/factor_miner.py:67#4f4cdb46，agent/graph.py:106#08cc2b74，agent/hypothesis_registry.py:828#2a331940，agent/hypothesis_registry.py:829#f13c2390，agent/hypothesis_registry.py:591#5b05bc25，agent/nodes/learn.py:869#b0a1a118
+- **链**：dfebaff8e53d

@@ -40,6 +40,7 @@ class _Env(unittest.TestCase):
         os.makedirs(os.path.join(self.kn, "entries"))
         fm.EVO_DIR, fm.KNOWLEDGE_DIR = self.evo, self.kn
         self._env = mock.patch.dict(os.environ, {"SIGNALS_DIR": self.sig, "FACTOR_MINER_MODE": "shadow",
+                                                 "FACTOR_MINER_OSS_MODE": "shadow",
                                                  "MINER_DAILY_N": "3"})
         self._env.start()
 
@@ -97,7 +98,7 @@ class TestModes(_Env):
             self.assertEqual(fm.recent_factors(), ["fm_mom_rev_v1"])
 
     def test_off_noop(self):
-        with mock.patch.dict(os.environ, {"FACTOR_MINER_MODE": "off"}):
+        with mock.patch.dict(os.environ, {"FACTOR_MINER_MODE": "off", "FACTOR_MINER_OSS_MODE": "off"}):
             self.assertEqual(fm.tick({}), "miner=off")
             self.assertFalse(os.path.exists(os.path.join(self.evo, "miner_day.json")))
 
@@ -148,7 +149,7 @@ class TestOSS(_Env):
         self.assertEqual(fm.quota_left(), 3)      # 不占 LLM 名额
         r2 = fm.absorb_oss()
         self.assertEqual(sum(v["tried"] for v in r2["by_lib"].values()), 0)
-        with mock.patch.dict(os.environ, {"FACTOR_MINER_MODE": "on"}):
+        with mock.patch.dict(os.environ, {"FACTOR_MINER_OSS_MODE": "on"}):
             r3 = fm.absorb_oss()
             n = len(self.reg())
             self.assertEqual(n, len(r3["registered"]))
@@ -159,7 +160,7 @@ class TestOSS(_Env):
 class TestGraphWiring(_Env):
     def test_off_does_not_import(self):
         import graph
-        with mock.patch.dict(os.environ, {"FACTOR_MINER_MODE": "off"}), \
+        with mock.patch.dict(os.environ, {"FACTOR_MINER_MODE": "off", "FACTOR_MINER_OSS_MODE": "off"}), \
                 mock.patch.object(fm, "tick") as t:
             self.assertEqual(graph.factor_miner_tick({}, "ladder=terminal(lv6:x)"), "")
             t.assert_not_called()

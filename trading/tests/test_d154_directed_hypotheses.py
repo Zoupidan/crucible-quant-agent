@@ -55,7 +55,8 @@ class TestA_OwnFactors(_Tmp):
         self.assertEqual(names, ["basis_mean_reversion", "funding_crowding"])
 
     def test_unmappable_marked_data_gap(self):
-        self.save([_h("hyp_a3", topic="瓶颈突破:盈亏比塌陷")])
+        # D-154c：含机制关键词（如"突破"）的会被确定性兜底选中池因子；这里用无任何机制词的 topic
+        self.save([_h("hyp_a3", topic="zzqx 无机制占位")])
         with mock.patch.object(hr, "recent_pool_factors", return_value=[]):
             specs = strategy._directed_hypothesis_specs(cycle=5, registry_path=self.reg)
         self.assertEqual(specs, [])

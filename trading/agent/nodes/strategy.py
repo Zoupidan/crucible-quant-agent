@@ -2889,7 +2889,17 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
             src = "own"
         else:
             facs, src = _resolve_hypothesis_factors(hyp)
-        if len(facs) < 2:
+            if len(facs) < 2 and not (len(facs) == 1 and hyp.get("gate")):
+                # D-154c：确定性兜底——按机制关键词从主池挑（新入池/冷门优先）
+                try:
+                    _pick = _hr.pick_factors_for(hyp, exists_fn=_factor_exists)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("directed_hypothesis: pick_factors_for failed for %s: %s", hid, e)
+                    _pick = []
+                if _pick:
+                    facs, src = _pick[:DIRECTED_MAX_FACTORS], "fallback"
+        _gate = hyp.get("gate") or ("trend_up" if len(facs) == 1 else None)
+        if len(facs) < 1 or (len(facs) == 1 and not _gate):
             if not is_retest:
                 unmapped.append(hid)
                 try:  # D-154：映射不到有效组合 → data_gap（不可测），不硬塞 funding 对
@@ -2934,7 +2944,7 @@ def _directed_hypothesis_specs(cycle: int = 0, limit: int = MAX_DIRECTED_SPECS_P
                 ],
                 "method": "weighted_score",
                 "score_threshold": 0.65,
-                "state_gate": None,
+                "state_gate": _gate if len(facs) == 1 else (hyp.get("gate") or None),
                 **_atr_exit_variant(),
             },
             "rationale": f"[HYP-DIRECTED] {hyp.get('id')}: {str(hyp.get('topic') or '')[:80]}",

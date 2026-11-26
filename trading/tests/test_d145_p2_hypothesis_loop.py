@@ -206,7 +206,9 @@ class TestHypothesisRegistryLifecycle(unittest.TestCase, _RegistrySandboxMixin):
         self.assertGreaterEqual(sync_res["rejected_recorded"], 1)
 
         summary = hr.registry_summary()
-        self.assertEqual(summary["total"], 2)
+        # D-154c：proposed=testing=0 时 sync_cycle 会兜底生成 starvation_seed 定向假设
+        seeds = [e for e in hr.load_registry() if e.get("source") == "starvation_seed"]
+        self.assertEqual(summary["total"] - len(seeds), 2)
         self.assertEqual(summary["falsified_count"], 1)
         self.assertEqual(summary["by_status"].get("validated"), 1)
         self.assertEqual(summary["recent_validated"][0]["id"], "hyp_bbb222")

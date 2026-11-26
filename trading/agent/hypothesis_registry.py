@@ -364,6 +364,10 @@ def _normalize_entry(raw: Dict[str, Any], default_cycle: int = 0) -> Dict[str, A
         "duplicate_of": str(raw.get("duplicate_of") or "").strip()[:40],
         "tested_tf": str(raw.get("tested_tf") or "").strip()[:12],
         "invalid_trials": max(0, _safe_int(raw.get("invalid_trials"), 0)),
+        # D-154c: optional regime gate for single-factor directed specs
+        "gate": (str(raw.get("gate") or "").strip()
+                 if str(raw.get("gate") or "").strip() in ("trend_up", "trend_down", "vol_expand", "vol_squeeze")
+                 else ""),
     }
 
 
@@ -558,15 +562,43 @@ def ingest_from_sources(
     }
     cyc = _safe_int(cycle, 0)
     added = 0
+    # D-154c：每条新假设的 factors 必须来自当前主池真实因子；COLD_QUOTA 在生成时生效
+    _pool_cache: Dict[str, Any] = {}
+
+    def _pool_ctx() -> Tuple[List[str], Set[str]]:
+        if not _pool_cache:
+            try:
+                _pool_cache["pool"] = available_factors()
+            except Exception as e:  # noqa: BLE001
+                log.warning("D-154c ingest: available_factors 失败（新假设记 data_gap）: %s", e)
+                _pool_cache["pool"] = []
+            _pool_cache["fresh"] = {_factor_stem(f) for f in recent_pool_factors() if _factor_stem(f)}
+        return _pool_cache["pool"], _pool_cache["fresh"]
+
+    batch_total = 0
+    batch_cold = 0
 
     def _try_add(candidate: Dict[str, Any]) -> None:
-        nonlocal added
+        nonlocal added, batch_total, batch_cold
         norm = _normalize_entry(candidate, default_cycle=cyc)
         if not norm["topic"] and not norm["hypothesis"]:
             return
         nt = _norm_text(norm["topic"])
         if norm["id"] in seen_ids or (nt and nt in seen_topics):
             return
+        if norm["status"] == "proposed":
+            pool, fresh = _pool_ctx()
+            need_cold = batch_cold < -(-(batch_total + 1) * int(round(COLD_QUOTA * 100)) // 100)
+            ok = assign_factors(norm, reg, require_cold=need_cold, pool=pool, fresh=fresh,
+                                exists_fn=lambda n, _p=set(pool): n in _p)
+            if not ok:
+                norm["factors"] = []
+                norm["status"] = "data_gap"
+                norm["falsified_reason"] = f"data_gap:{NO_COMBO_REASON}@ingest"
+            else:
+                batch_total += 1
+                if _is_cold_set(norm, reg, fresh):
+                    batch_cold += 1
         fs = factor_set_of(norm)
         if fs and fs in seen_fsets:
             return
@@ -789,6 +821,274 @@ def _set_status(hyp_id: str, status: str, cycle: int = 0,
     if target is not None:
         save_registry(reg, path=path)
     return target
+
+
+# ---------------------------------------------------------------- D-154c 因子填充 / 复活 / 防饥饿
+
+DATA_GAP_REVIVE_N = 4          # 每轮最多复活 no_valid_factor_combo 的 data_gap 条数（env HYP_DATA_GAP_REVIVE_N）
+STARVATION_MIN_SEEDS = 2       # proposed=testing=0 时每轮至少生成的定向假设数
+STARVATION_TFS = ("1h", "4h", "15m")
+NO_COMBO_REASON = "no_valid_factor_combo"
+# 机制关键词 → 池中因子名子串（小写）
+_MECH_FACTOR_KEYWORDS: Tuple[Tuple[Tuple[str, ...], Tuple[str, ...]], ...] = (
+    (("funding", "资金费", "carry", "拥挤"), ("funding",)),
+    (("momentum", "动量", "trend", "趋势", "breakout", "突破"), ("mom", "roc", "trend", "cntp", "session_asia")),
+    (("revers", "反转", "mean", "均值", "回归", "超买", "超卖"), ("rev", "rsv", "mean_reversion", "zscore", "ksft")),
+    (("volatil", "波动", "atr", "振幅"), ("std", "klen", "vol", "atr")),
+    (("volume", "成交量", "量价", "taker", "cvd", "flow", "主动买"), ("vstd", "wvma", "corr", "taker", "cvd")),
+    (("session", "时段", "开盘", "intraday", "日内"), ("session",)),
+    (("lead", "lag", "领涨", "传导", "spillover"), ("lead",)),
+    (("basis", "基差", "premium"), ("basis",)),
+    (("open interest", "持仓量", "open_interest"), ("oi_",)),
+    (("pair", "spread", "价差", "配对"), ("pair_spread",)),
+)
+_STRUCTURAL_FALLBACK = ("funding_crowding", "funding_momentum", "session_open_drift", "btc_lead_lag",
+                        "pair_spread_zscore", "oi_price_divergence", "basis_mean_reversion")
+
+
+def data_gap_revive_n() -> int:
+    import os
+    try:
+        return max(0, int(os.environ.get("HYP_DATA_GAP_REVIVE_N", DATA_GAP_REVIVE_N)))
+    except ValueError:
+        return DATA_GAP_REVIVE_N
+
+
+def factor_exists(name: str) -> bool:
+    """D-154c：委托 strategy._factor_exists（结构内置 / SIGNALS / signals_custom 主池）。"""
+    n = str(name or "").strip().split("@", 1)[0]
+    if not n:
+        return False
+    try:
+        import importlib
+        st = importlib.import_module("strategy")
+        return bool(st._factor_exists(n))
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154c factor_exists 降级（按池清单判定）%s: %s", n, e)
+        return n in set(available_factors())
+
+
+def available_factors() -> List[str]:
+    """D-154c：当前主池真实可用因子名（结构内置 + signals_custom 主 registry）。"""
+    out: List[str] = []
+    try:
+        import importlib
+        out.extend(getattr(importlib.import_module("strategy"), "_STRUCTURAL_BUILTIN_FACTORS", _STRUCTURAL_FALLBACK))
+    except Exception:  # noqa: BLE001
+        out.extend(_STRUCTURAL_FALLBACK)
+    try:
+        import signal_sandbox as _sb
+        out.extend(sorted(str(k) for k in (_sb.load_registry() or {})))
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154c available_factors: signals_custom registry 读取失败（仅结构因子）: %s", e)
+    seen: Set[str] = set()
+    return [f for f in out if f and not (f in seen or seen.add(f))]
+
+
+def factor_catalog(reg: Optional[Sequence[Dict[str, Any]]] = None,
+                   pool: Optional[Sequence[str]] = None,
+                   fresh: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+    """D-154c：[{name, fresh, cold, cooled, count}]，新入池 > 冷门 > 其余，冷却者置尾并标禁用。"""
+    reg = list(reg) if reg is not None else load_registry()
+    pool = list(pool) if pool is not None else available_factors()
+    fr = {_factor_stem(f) for f in (recent_pool_factors() if fresh is None else fresh) if _factor_stem(f)}
+    cooled = cooled_factors(reg)
+    _, total = factor_usage_counts(reg)
+    rows = []
+    for f in pool:
+        s = _factor_stem(f)
+        if not s:
+            continue
+        c = total.get(s, 0)
+        rows.append({"name": f, "fresh": s in fr, "cold": c <= COLD_FACTOR_MAX_COUNT,
+                     "cooled": s in cooled, "count": c})
+    rows.sort(key=lambda r: (r["cooled"], not r["fresh"], not r["cold"], r["count"], r["name"]))
+    return rows
+
+
+def prompt_factor_block(reg: Optional[Sequence[Dict[str, Any]]] = None, limit: int = 40,
+                        pool: Optional[Sequence[str]] = None, fresh: Optional[Iterable[str]] = None) -> str:
+    """D-154c：LLM 提议假设时的可用因子清单（新入池/冷门在前，冷却标禁用）。"""
+    rows = factor_catalog(reg, pool=pool, fresh=fresh)
+    ok = [r for r in rows if not r["cooled"]][:limit]
+    ban = [r["name"] for r in rows if r["cooled"]][:20]
+    lines = ["【可用因子清单（factors 字段只能从这里选 1~3 个，优先新入池/冷门）】"]
+    for r in ok:
+        tag = "新入池" if r["fresh"] else ("冷门" if r["cold"] else "常用")
+        lines.append(f"- {r['name']}（{tag}）")
+    if ban:
+        lines.append("【禁用（冷却中，证伪≥%d 次）】%s" % (FACTOR_COOLDOWN_K, ", ".join(ban)))
+    return "\n".join(lines)
+
+
+def _mech_text(entry: Dict[str, Any]) -> str:
+    return " " + " ".join(str(entry.get(k) or "") for k in
+                          ("topic", "hypothesis", "mechanism", "exit_hint")).lower() + " " + \
+        " ".join(str(x).lower() for x in (entry.get("data_needed") or [])) + " "
+
+
+def pick_factors_for(entry: Dict[str, Any],
+                     reg: Optional[Sequence[Dict[str, Any]]] = None,
+                     pool: Optional[Sequence[str]] = None,
+                     fresh: Optional[Iterable[str]] = None,
+                     exists_fn: Any = None,
+                     require_cold: bool = False,
+                     k: int = 2) -> List[str]:
+    """D-154c 确定性兜底：先保留假设自带且真实存在、未冷却的因子；不足再按机制关键词从池中挑，
+    优先新入池/冷门；关键词无命中时只退到新入池因子。require_cold=True 时结果必含冷门/新因子。
+    挑不到返回 []（调用方标 data_gap）。"""
+    reg = list(reg) if reg is not None else load_registry()
+    ex = exists_fn or factor_exists
+    cat = factor_catalog(reg, pool=pool, fresh=fresh)
+    usable = [r for r in cat if not r["cooled"]]
+    by_stem = {_factor_stem(r["name"]): r for r in usable}
+    chosen: List[str] = []
+    for f in entry.get("factors") or []:
+        s = _factor_stem(str(f).split("@", 1)[0])
+        name = str(f).split("@", 1)[0].strip()
+        if s in by_stem and name not in chosen and ex(name):
+            chosen.append(name)
+    chosen = chosen[:3]
+    text = _mech_text(entry)
+    subs: List[str] = []
+    for kws, ss in _MECH_FACTOR_KEYWORDS:
+        if any(kw in text for kw in kws):
+            subs.extend(ss)
+    matched = [r for r in usable if any(sub in r["name"].lower() for sub in subs)] if subs else []
+    if not matched and not chosen:
+        matched = [r for r in usable if r["fresh"]]
+    want = max(1, int(k))
+
+    def _is_cold(name: str) -> bool:
+        r = by_stem.get(_factor_stem(name))
+        return bool(r and (r["fresh"] or r["cold"]))
+
+    for r in matched:  # 已按 新入池>冷门>计数 排好序
+        if len(chosen) >= want:
+            break
+        if r["name"] not in chosen and ex(r["name"]):
+            chosen.append(r["name"])
+    if require_cold and chosen and not any(_is_cold(c) for c in chosen):
+        cold_pool = [r for r in (matched or usable) if (r["fresh"] or r["cold"]) and r["name"] not in chosen]
+        for r in cold_pool:
+            if ex(r["name"]):
+                if len(chosen) >= want:
+                    chosen[-1] = r["name"]
+                else:
+                    chosen.append(r["name"])
+                break
+    if not chosen:
+        return []
+    if combo_falsified_status(chosen, "", reg=reg).get("blocked"):
+        # 同集合已证伪：换掉末位因子再试一次
+        for r in matched:
+            if r["name"] in chosen or not ex(r["name"]):
+                continue
+            alt = chosen[:-1] + [r["name"]] if len(chosen) > 1 else [chosen[0], r["name"]]
+            if not combo_falsified_status(alt, "", reg=reg).get("blocked"):
+                return alt
+        return []
+    return chosen
+
+
+def assign_factors(entry: Dict[str, Any], reg: Sequence[Dict[str, Any]], require_cold: bool = False,
+                   pool: Optional[Sequence[str]] = None, fresh: Optional[Iterable[str]] = None,
+                   exists_fn: Any = None) -> bool:
+    """就地为 entry 填 factors（只用池中真实因子）；单因子时附趋势门。返回是否成功。"""
+    facs = pick_factors_for(entry, reg, pool=pool, fresh=fresh, exists_fn=exists_fn, require_cold=require_cold)
+    if not facs:
+        return False
+    entry["factors"] = facs
+    if len(facs) == 1 and not entry.get("gate"):
+        entry["gate"] = "trend_up"
+    return True
+
+
+def _is_cold_set(entry: Dict[str, Any], reg: Sequence[Dict[str, Any]], fresh: Set[str]) -> bool:
+    _, total = factor_usage_counts(reg)
+    return any(f in fresh or total.get(f, 0) <= COLD_FACTOR_MAX_COUNT for f in factor_set_of(entry))
+
+
+def revive_data_gaps(cycle: int = 0, limit: Optional[int] = None,
+                     path: Optional[Union[str, Path]] = None,
+                     pool: Optional[Sequence[str]] = None, fresh: Optional[Iterable[str]] = None,
+                     exists_fn: Any = None) -> List[str]:
+    """D-154c：no_valid_factor_combo 的 data_gap 在池里出现匹配因子后重映射回 proposed（每轮 ≤N）。"""
+    n = data_gap_revive_n() if limit is None else max(0, int(limit))
+    if n <= 0:
+        return []
+    reg = load_registry(path=path)
+    out: List[str] = []
+    for e in reg:
+        if len(out) >= n:
+            break
+        if e.get("status") != "data_gap" or NO_COMBO_REASON not in str(e.get("falsified_reason") or ""):
+            continue
+        trial = dict(e)
+        if not e.get("factors"):
+            trial["factors"] = []
+        if not assign_factors(trial, reg, pool=pool, fresh=fresh, exists_fn=exists_fn):
+            continue
+        e["factors"] = trial["factors"]
+        if trial.get("gate"):
+            e["gate"] = trial["gate"]
+        e["status"] = "proposed"
+        e["updated_cycle"] = _safe_int(cycle, 0)
+        e["falsified_reason"] = f"revived:{NO_COMBO_REASON}@c{_safe_int(cycle, 0)}"
+        out.append(str(e.get("id")))
+    if out:
+        save_registry(reg, path=path)
+        log.info("D-154c data_gap 复活 %d 条: %s", len(out), ",".join(out))
+    return out
+
+
+def seed_starvation(cycle: int = 0, path: Optional[Union[str, Path]] = None,
+                    pool: Optional[Sequence[str]] = None, fresh: Optional[Iterable[str]] = None,
+                    exists_fn: Any = None, n: int = STARVATION_MIN_SEEDS) -> List[str]:
+    """D-154c：proposed=testing=0 时从新入池/冷门因子确定性生成 ≥n 条定向假设
+    （单因子 / 因子+趋势门交替，tf 轮换）。已冷却或同 combo@tf 已证伪者跳过。"""
+    reg = load_registry(path=path)
+    if any(e.get("status") in ("proposed", "testing", "implementing") for e in reg):
+        return []
+    ex = exists_fn or factor_exists
+    cat = [r for r in factor_catalog(reg, pool=pool, fresh=fresh) if not r["cooled"] and (r["fresh"] or r["cold"])]
+    ids = {e["id"] for e in reg}
+    made: List[str] = []
+    cyc = _safe_int(cycle, 0)
+    for r in cat:
+        if len(made) >= max(1, int(n)):
+            break
+        name = r["name"]
+        if not ex(name):
+            continue
+        k = len(made) + cyc
+        tf = STARVATION_TFS[k % len(STARVATION_TFS)]
+        gate = ("trend_up", None)[k % 2]
+        if combo_falsified_status([name], tf, reg=reg).get("blocked"):
+            continue
+        topic = f"饥饿兜底:{name}@{tf}" + ("+trend_up" if gate else "")
+        ent = _normalize_entry({
+            "topic": topic,
+            "hypothesis": f"{'新入池' if r['fresh'] else '冷门'}因子 {name} 单因子定向检验"
+                          + ("（趋势门 trend_up）" if gate else ""),
+            "source": "starvation_seed",
+            "mechanism": f"台账空转兜底：{name} 在 {tf} 的独立预测力",
+            "factors": [name],
+            "gate": gate or "",
+            "target_tfs": [tf],
+            "status": "proposed",
+            "created_cycle": cyc,
+            "updated_cycle": cyc,
+        }, default_cycle=cyc)
+        if ent["id"] in ids:
+            continue
+        ids.add(ent["id"])
+        reg.append(ent)
+        made.append(ent["id"])
+    if made:
+        save_registry(reg, path=path)
+        log.warning("D-154c 台账饥饿（proposed=testing=0）⇒ 兜底生成 %d 条定向假设: %s", len(made), ",".join(made))
+    return made
 
 
 def next_proposed(limit: int = 3, path: Optional[Union[str, Path]] = None,
@@ -1172,7 +1472,20 @@ def sync_cycle(
         log.warning("D-151 prestage settle failed (non-fatal): %s", e)
 
     ingested = ingest_from_sources(cycle=cyc, path=path)
+    # D-154c：data_gap 复活 + 空台账防饥饿（失败只降级告警）
+    revived: List[str] = []
+    seeded: List[str] = []
+    try:
+        revived = revive_data_gaps(cycle=cyc, path=path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154c revive_data_gaps failed (non-fatal): %s", e)
+    try:
+        seeded = seed_starvation(cycle=cyc, path=path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154c seed_starvation failed (non-fatal): %s", e)
     return {
+        "revived": revived,
+        "seeded": seeded,
         "validated_recorded": validated_recorded,
         "rejected_recorded": rejected_recorded,
         "prestage_recorded": prestage_recorded,

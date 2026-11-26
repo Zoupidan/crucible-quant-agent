@@ -863,6 +863,12 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
     if recent_topics:
         avoid_block = "\n避免与已有简报重复：\n" + "\n".join(f"- {t}" for t in recent_topics)
 
+    factor_block = ""
+    try:  # D-154c：给出主池可用因子清单（新入池/冷门在前，冷却标禁用）
+        import hypothesis_registry as _hr_fb
+        factor_block = "\n\n" + _hr_fb.prompt_factor_block(limit=40)
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-154c 因子清单注入失败（假设 factors 交由入库兜底）: %s", e)
     prompt = (
         "你是加密与跨资产永续合约量化研究检索专家（专注 Binance USDT-M 混合永续池：Crypto + TradFi 股票/ETF/大宗商品，15m/1h/4h）。\n"
         "请聚焦**非传统纯 OHLCV 指标之外**的真实永续合约 Alpha 来源，给出 2~3 条紧凑、结构化、可直接验证的研究简报：\n"
@@ -874,8 +880,10 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
         + mkt_block
         + wh_block
         + avoid_block
-        + "\n\n严格直接输出完整闭合 JSON 对象（禁止截断、每条 hypothesis <=120字）：\n"
+        + factor_block
+        + "\n\n严格直接输出完整闭合 JSON 对象（禁止截断、每条 hypothesis <=120字；factors 只能取自上方可用因子清单）：\n"
         '{"briefs":[{"topic":"研究主题","hypothesis":"核心可检验假设与微观机制",'
+        '"factors":["清单中的因子名1","因子名2"],'
         '"data_needed":["funding","utc_hour","btc_ret"],"target_tfs":["15m","1h","4h"],'
         '"exit_hint":"建议出场几何/持仓周期提示"}]}'
     )
@@ -916,9 +924,11 @@ def refresh_research_briefs(state: Optional[Dict[str, Any]] = None) -> Dict[str,
         data_needed = [str(x).strip()[:40] for x in (item.get("data_needed") or []) if str(x).strip()][:8]
         target_tfs = [str(x).strip()[:10] for x in (item.get("target_tfs") or ["15m", "1h", "4h"]) if str(x).strip()][:4]
         exit_hint = str(item.get("exit_hint") or "").strip()[:160]
+        factors = [str(x).strip()[:80] for x in (item.get("factors") or []) if str(x).strip()][:3]
         new_briefs.append({
             "topic": topic,
             "hypothesis": hyp,
+            "factors": factors,
             "data_needed": data_needed,
             "target_tfs": target_tfs or ["15m", "1h", "4h"],
             "exit_hint": exit_hint,

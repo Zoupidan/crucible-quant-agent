@@ -102,8 +102,10 @@ def factor_miner_tick(state, ladder_note=""):
     - 任何异常只 log.warning（fail-closed：不入池），不拖垮主循环。
     """
     m = str(os.environ.get("FACTOR_MINER_MODE", "shadow") or "shadow").strip().lower()
+    # D-154c：开源确定性吸收独立开关（默认 on）；两者都 off 才不导入模块
+    om = str(os.environ.get("FACTOR_MINER_OSS_MODE", "on") or "on").strip().lower()
     terminal = str(ladder_note or "").startswith("ladder=terminal")
-    if m == "off":
+    if m == "off" and om == "off":
         return ""
     try:
         import factor_miner as _fm

@@ -5610,3 +5610,28 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 
 ### 5. 未改的禁区
 `optimize`/`control`/`worker_pipeline` 淘汰路径仍记 `unknown_gate`——这几处属禁区，未接入门名；worker 角色思考档位在禁区 `config.py` 中，未调整。
+
+## 116. D-154c（2026-11-26）— 假设必填池内因子、开源吸收独立开关、data_gap 复活与空台账防饥饿
+
+**提交**：本地完成，未提交；待部署（线上为 c1fd8d0，本地 D-154 为 0d344e7）。
+**改动范围**：`trading/agent/{factor_miner.py,graph.py,hypothesis_registry.py,nodes/strategy.py,nodes/learn.py}`；测试 `trading/tests/test_d154c_factor_fill.py`（新）、`test_d154_factor_miner.py`、`test_d154_directed_hypotheses.py`、`test_d145_p2_hypothesis_loop.py`；`docs/claims_ledger.md` C-2026-11-26-13/14。
+
+### 1. 实测证据（D-154 上线 25 分钟）
+① 台账清空：falsified 51、archived 14、data_gap 10，proposed 0、testing 0。新增 10 条 data_gap 均为 `data_gap:no_valid_factor_combo` 且 `factors=[]`；另一批为 `inherited:combo_cooled:funding_crowding+funding_momentum falsified×27`。去重与冷却按设计生效，但 worker / chat_search 来源基本不填 `factors`（或只填 funding），定向通道无可测对象。
+② 开源吸收 shadow：Alpha101 21/22、Alpha158 9/9、加密 6/10，全部过 `signal_sandbox.register` 完整门；但 shadow 不入主池，假设生成器与 `recent_factors()` 看不到这 36 个因子。
+③ LLM 通道 3 次 `deepseek-v4.1-flash`（role=factor_miner）：1 次被拒（恒为 0）；其余 2 次结果在线上 `evolution/factor_miner_ledger.json`，本地无该文件，未核实（待验证）。
+
+### 2. 决定与改动
+**A 开关拆分**：新增 `FACTOR_MINER_OSS_MODE`（off|shadow|on，默认 on，非法值按 shadow）专控开源确定性吸收；LLM 代码仍由 `FACTOR_MINER_MODE`（默认 shadow）控制。`validate_and_register(run_mode=)` 显式传模式；`absorb_oss` 用 `oss_mode()`，幂等不变（已在池 base 名跳过、同 fid+mode 账本去重）。`recent_factors()` 按通道各自开关返回 on 入池产物。`tick`/`graph.factor_miner_tick` 两者均 off 才不导入模块。
+**B 假设必填 factors**：`hypothesis_registry.ingest_from_sources`（research_briefs/chat_search、worker_hypotheses、audit_bottleneck 三入口的唯一汇合点）对每条新 proposed 调 `assign_factors`：保留自带且在池、未冷却的因子，不足按机制关键词（`_MECH_FACTOR_KEYWORDS`）从池中挑，新入池 > 冷门 > 计数少优先；挑不到入库即 `data_gap:no_valid_factor_combo@ingest`。COLD_QUOTA 30% 在生成时按批内累计强制（`require_cold`），不再只靠排序。池 = 结构内置因子 + signals_custom 主 registry（`available_factors`），存在性走 `strategy._factor_exists`。`learn.refresh_research_briefs` 提示词注入 `prompt_factor_block`（冷门/新入池在前、冷却标禁用），brief 透传 `factors`。`strategy._directed_hypothesis_specs` 在自身/关键词映射不足时再调 `pick_factors_for` 兜底，单因子附 `state_gate=trend_up`。worker 假设由禁区 `worker_pipeline.py` 写出，**未改该文件**，在下游 ingest 补齐。
+**C data_gap 复活**：`revive_data_gaps` 每轮（`sync_cycle` 末尾）对 `no_valid_factor_combo` 的 data_gap 重选因子（factors=[] 走 B 兜底），成功即回 proposed，每轮 ≤`HYP_DATA_GAP_REVIVE_N`（默认 4）。其他原因（如 zero_activation）不动。
+**D 防空台账饥饿**：proposed=testing=implementing=0 时 `seed_starvation` 从新入池/冷门、未冷却因子确定性生成 ≥2 条（`starvation_seed`，单因子与因子+trend_up 交替，tf 按 1h/4h/15m 轮换，同 combo@tf 已证伪跳过）。
+
+### 3. 开关与回退
+`FACTOR_MINER_OSS_MODE=off` 停开源入池（已入池因子不自动撤回，需要时人工从 registry 删除）；`FACTOR_MINER_MODE=off` 停 LLM；`HYP_DATA_GAP_REVIVE_N=0` 停复活。代码回退为还原本节文件；台账新增 `gate` 字段为追加式。
+
+### 4. 验收
+定向 `test_d154c_factor_fill`/`test_d154_*`/`test_d145_p2_hypothesis_loop` OK；全量 `unittest discover` OK；`check_claims.py` 退出码 0。上线后观察：proposed/testing 不再同时为 0；新 proposed 的 factors 非空且在池；`[D-154c]` 复活/兜底日志；开源因子出现在 `recent_factors()`。
+
+### 5. 未改的禁区
+`worker_pipeline.py`（worker 假设生成入口）未动，factors 在下游 `ingest_from_sources` 补齐。

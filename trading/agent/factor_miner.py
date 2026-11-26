@@ -58,6 +58,23 @@ def mode():
     return m
 
 
+def oss_mode():
+    """D-154c：开源确定性吸收独立开关 FACTOR_MINER_OSS_MODE（默认 on）。
+
+    公式确定、不经 LLM、且走 signal_sandbox.register 全套前视/因果门，故默认正式入池；
+    LLM 通道仍由 FACTOR_MINER_MODE（默认 shadow）控制。两者都可设 off 回退。
+    """
+    m = str(os.environ.get("FACTOR_MINER_OSS_MODE", "on") or "on").strip().lower()
+    if m not in MODES:
+        log.warning("FACTOR_MINER_OSS_MODE=%r 非法 ⇒ 按 shadow 处理（fail-closed：不入池）", m)
+        return "shadow"
+    return m
+
+
+def any_enabled():
+    return mode() != "off" or oss_mode() != "off"
+
+
 def daily_n():
     try:
         return max(0, int(os.environ.get("MINER_DAILY_N", "3")))
@@ -173,8 +190,13 @@ def record_gap(fields, card, source):
 
 
 def recent_factors(days=None):
-    """最近 N 天 **on 模式正式入池** 的新因子名（registry key）。shadow/off ⇒ []。"""
-    if mode() != "on":
+    """最近 N 天 **on 模式正式入池** 的新因子名（registry key）。
+
+    D-154c：开源吸收（channel=oss）按 FACTOR_MINER_OSS_MODE、LLM 通道按 FACTOR_MINER_MODE
+    分别判定；对应通道非 on ⇒ 该通道产物不返回。
+    """
+    llm_on, oss_on = mode() == "on", oss_mode() == "on"
+    if not (llm_on or oss_on):
         return []
     try:
         days = float(days if days is not None else os.environ.get("MINER_RECENT_DAYS", "7"))
@@ -183,7 +205,8 @@ def recent_factors(days=None):
     cut = time.time() - days * 86400
     out = []
     for r in _ledger():
-        if r.get("outcome") == "registered" and r.get("mode") == "on" \
+        ch_on = oss_on if r.get("channel") == "oss" else llm_on
+        if ch_on and r.get("outcome") == "registered" and r.get("mode") == "on" \
                 and float(r.get("ts") or 0) >= cut and r.get("key") and r["key"] not in out:
             out.append(r["key"])
     return out
@@ -297,13 +320,14 @@ def _corr(a, b):
     return sum((a[i] - ma) * (b[i] - mb) for i in range(n)) / (sa * sbb) ** 0.5
 
 
-def validate_and_register(name, code, param_schema, meta, peers=None):
+def validate_and_register(name, code, param_schema, meta, peers=None, run_mode=None):
     """全套校验；on 模式入主池，shadow 模式入 _shadow。返回 dict(outcome, reason, key, stage)。
 
     peers: {name: sig} 本批已通过者（用于 |ρ|>0.9 去重），会被就地追加。
+    run_mode: D-154c 显式模式（开源通道传 oss_mode()）；缺省用 LLM 通道 mode()。
     """
     import signal_sandbox as sb
-    m = mode()
+    m = run_mode if run_mode in MODES else mode()
     if m == "off":
         return {"outcome": "skipped", "stage": "mode", "reason": "mode=off"}
     ok, why = static_check(code, name)
@@ -606,7 +630,7 @@ def absorb_oss(force=False):
 
     返回 {"by_lib": {lib: {tried, passed, failed: {stage: n}}}, "registered": [...], ...}。
     """
-    m = mode()
+    m = oss_mode()   # D-154c：开源通道独立开关（默认 on）
     rep = {"mode": m, "by_lib": {}, "registered": [], "shadow_pass": [], "skipped": 0}
     if m == "off":
         return rep
@@ -640,7 +664,7 @@ def absorb_oss(force=False):
         res = validate_and_register(fid, code, _PARAMS,
                                     {"gate": "factor_miner", "rationale": "[%s] %s" % (lib, why),
                                      "market_state": "oss:" + lib, "invalidation": "IC 衰减/换手异常"},
-                                    peers=peers)
+                                    peers=peers, run_mode=m)
         _append_ledger({"channel": "oss", "lib": lib, "fid": fpr, "name": fid, "mode": m,
                         "outcome": res["outcome"], "stage": res.get("stage"),
                         "reason": res.get("reason", ""), "key": res.get("key")})
@@ -832,7 +856,8 @@ def tick(state, terminal=False, llm_fn=None):
     - LLM：非终态每日一次（用当日名额）；lv6 终态时**优先**：当日名额未用完即每轮执行。
     """
     m = mode()
-    if m == "off":
+    om = oss_mode()
+    if m == "off" and om == "off":
         return "miner=off"
     import sys as _sys
     if "unittest" in _sys.modules and EVO_DIR is None and llm_fn is None:
@@ -841,7 +866,7 @@ def tick(state, terminal=False, llm_fn=None):
         return "miner=skipped(test)"
     d = _day()
     parts = []
-    if d.get("oss_on") != m:
+    if om != "off" and d.get("oss_on") != om:
         try:
             r = absorb_oss()
             tried = sum(v["tried"] for v in r["by_lib"].values())
@@ -851,9 +876,9 @@ def tick(state, terminal=False, llm_fn=None):
             log.warning("factor_miner 开源吸收失败（不入池）：%s: %s", type(e).__name__, e)
             parts.append("oss=failed")
         d = _day()
-        d["oss_on"] = m
+        d["oss_on"] = om
         _save_day(d)
-    run_llm = quota_left() > 0 and (terminal or not d.get("llm_ran"))
+    run_llm = m != "off" and quota_left() > 0 and (terminal or not d.get("llm_ran"))
     if run_llm:
         try:
             r = mine_llm(budget=quota_left() if terminal else None, llm_fn=llm_fn)
@@ -865,7 +890,7 @@ def tick(state, terminal=False, llm_fn=None):
         d = _day()
         d["llm_ran"] = True
         _save_day(d)
-    return "miner[%s]%s" % (m, (" " + "; ".join(parts)) if parts else "=idle")
+    return "miner[%s|oss=%s]%s" % (m, om, (" " + "; ".join(parts)) if parts else "=idle")
 
 
 def daily_summary():

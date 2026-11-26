@@ -7277,3 +7277,12 @@ control 合并前后未做同批数值对照；③ 4/8/12 进程数未做对比�
 - **提交**：本地未提交；待部署。
 - **回滚点**：`FACTOR_MINER_MODE=off`；代码回退本次改动文件。
 - **风险/未闭合**：禁区 optimize/control/worker_pipeline 淘汰仍记 `unknown_gate`；worker 思考档位（禁区 config.py）未调；Alpha191/360 未做；线上效果未观测。
+
+## [2026-11-26] D-154c 假设不填 factors 致定向通道饥饿、开源因子 shadow 不可见
+
+- **现象/根因**：D-154 上线 25 分钟台账 proposed=testing=0；10 条 data_gap 均 `no_valid_factor_combo` 且 `factors=[]`，另一批 `inherited:combo_cooled:funding_crowding+funding_momentum`。假设生成器不填 factors；开源 36 因子在 shadow 不入主池，生成器看不到。
+- **修法**：`FACTOR_MINER_OSS_MODE`（默认 on）独立控开源吸收；`ingest_from_sources` 用 `assign_factors` 强制池内 factors 并在生成时执行 COLD_QUOTA；learn 提示词注入可用因子清单；`revive_data_gaps`（每轮 ≤4）；`seed_starvation`（空台账 ≥2 条）；定向 spec 单因子 + trend_up 门。详见 DECISIONS §116。
+- **验收**：全量 unittest OK；`check_claims.py` 退出码 0（C-2026-11-26-13/14）。
+- **提交**：本地未提交；待部署。
+- **回滚点**：`FACTOR_MINER_OSS_MODE=off`、`HYP_DATA_GAP_REVIVE_N=0`；代码回退本次改动文件。
+- **风险/未闭合**：开源因子 on 入池后 DSR 的 N 随试验增长；LLM 通道另 2 次结果需线上 ledger 核实；禁区 worker_pipeline 未改。
