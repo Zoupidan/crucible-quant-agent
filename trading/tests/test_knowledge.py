@@ -476,7 +476,9 @@ class TestKnowledgeNode(unittest.TestCase):
             # D-143（2026-11-26）：AlphaMiner 温度 0.45+非OHLCV目录+worker_hypotheses 落盘，
             #   ComboArchitect 解锁 4h/factor_consensus/factor_rank 与现代波段出场键；old 19a8e37216aef9089f0dab53bfba45e5。
             # D-145（2026-11-26）：扩展 7 个非OHLCV 结构因子目录、opt-in event_gate 与已证伪方向避让；old ef1d50110f661c91bb169f3452683c97。
-            "trading/agent/worker_pipeline.py": "de39b5a04ab8ca3b1254b477515b8505",
+            # D-152（2026-11-26）：_factor_lookahead_check 对内建非OHLCV结构因子回退到 factor_combo
+            #   源码（含直接调用的同模块辅助函数）扫描，否决语义不变；tag d152-baseline；old de39b5a04ab8ca3b1254b477515b8505。
+            "trading/agent/worker_pipeline.py": "1cc7528f494bcaad3b046d246584b21f",
             # D-135-RW（2026-11-13）：终审怀疑 #2 返工——_ATR_DEFAULTS 补 trail_atr=2.0、
             #   删除静态 trail_act 预填（严禁固定百分比短路撮合层动态 1R 缓冲），同批锚。
             # D-135-RW 二次（终审对抗 #3 高危旁路）：部分 ATR 键输入逐键补齐（全缺全注

@@ -711,6 +711,21 @@ def _factor_lookahead_check(prop, diag: Optional[Dict[str, Any]] = None):
             if _os.path.exists(cand):
                 path = cand
         if not path or not _os.path.exists(path):
+            # D-152：内建非 OHLCV 结构因子不在 signals 目录，回退到 factor_combo 取源码
+            #   （本函数 + 其直接调用的同模块辅助函数）。否决语义不变：命中即违规。
+            if base in _STRUCTURAL_NON_OHLCV_CATALOG:
+                trees = _builtin_factor_trees(base)
+                if trees:
+                    vs: List[str] = []
+                    for _label, _t in trees:
+                        try:
+                            for _x in signal_sandbox.future_index_violations(_t):
+                                vs.append(_x if _label == base else f"{_label}:{_x}")
+                        except Exception as e:  # noqa: BLE001
+                            _note("unreadable", f"{name}: 内建源码扫描失败 {type(e).__name__}")
+                    if vs:
+                        bad.append(f"{name}: {', '.join(vs[:3])}")
+                    continue
             _note("unreadable", f"{name}: 源码不可定位")
             continue
         try:
@@ -723,6 +738,60 @@ def _factor_lookahead_check(prop, diag: Optional[Dict[str, Any]] = None):
         if v:
             bad.append(f"{name}: {', '.join(v[:3])}")
     return bad
+
+
+def _builtin_factor_trees(name: str, module: Any = None) -> List[Tuple[str, Any]]:
+    """D-152：取内建结构因子 `name` 及其直接调用的同模块辅助函数的 AST。
+
+    优先 inspect.getsource；失败时在模块源文件里用 AST 定位同名 FunctionDef。
+    取不到返回 []（调用方照旧记 unreadable）。`module` 仅供测试注入，缺省 factor_combo。
+    """
+    import ast as _ast
+    import inspect as _inspect
+    import textwrap as _tw
+    try:
+        if module is None:
+            import factor_combo as module  # type: ignore
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-152 内建因子源码回退不可用（factor_combo import）: %s", e)
+        return []
+    mod_defs: Dict[str, Any] = {}
+    try:
+        with open(_inspect.getsourcefile(module) or "", encoding="utf-8") as fh:
+            for _n in _ast.parse(fh.read()).body:
+                if isinstance(_n, _ast.FunctionDef):
+                    mod_defs[_n.name] = _n
+    except Exception as e:  # noqa: BLE001
+        log.warning("D-152 factor_combo 源文件 AST 解析失败: %s", e)
+
+    def _tree_of(fname: str):
+        fn = getattr(module, fname, None)
+        if fn is not None:
+            try:
+                return _ast.parse(_tw.dedent(_inspect.getsource(fn)))
+            except Exception:  # noqa: BLE001 —— 回退到 AST 定位
+                pass
+        node = mod_defs.get(fname)
+        if node is not None:
+            return _ast.Module(body=[node], type_ignores=[])
+        return None
+
+    main = _tree_of(name)
+    if main is None:
+        return []
+    out: List[Tuple[str, Any]] = [(name, main)]
+    known = set(mod_defs) | {k for k, v in vars(module).items() if callable(v)}
+    helpers = sorted({
+        c.func.id for c in _ast.walk(main)
+        if isinstance(c, _ast.Call) and isinstance(c.func, _ast.Name)
+        and c.func.id != name and c.func.id in known
+        and (c.func.id in mod_defs or getattr(getattr(module, c.func.id, None), "__module__", None) == module.__name__)
+    })
+    for h in helpers:
+        t = _tree_of(h)
+        if t is not None:
+            out.append((h, t))
+    return out
 
 
 # ATR 自适应出场 / 现代波段出场 / 入场确认键（v5.0 §2.4.1 + D-143）。这些是**纯执行层键**：
