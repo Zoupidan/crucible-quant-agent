@@ -60,6 +60,10 @@ class _Sandbox(unittest.TestCase):
             self._p.append(mock.patch.object(config, attr, val))
         # D-157：生产 agent.env 设 SEARCH_HISTORY_WEIGHT_MODE=on；本契约测试锁的是轮转本身，须隔离。
         self._p.append(mock.patch.dict(os.environ, {"SEARCH_HISTORY_WEIGHT_MODE": "off"}))
+        # 生产 state/relax_ladder 处于 level>0 时 effective(universe_n/universe_cycle_budget)
+        # 会偏离 config 基线（实测生产目录 test_18/21/22/25 失败）；指向不存在的临时状态 ⇒ level=0。
+        self._p.append(mock.patch.dict(os.environ, {
+            "RELAX_STATE_PATH": os.path.join(self.tmp, "relax_state_absent.json")}))
         for p in self._p:
             p.start()
         universe.reload()
