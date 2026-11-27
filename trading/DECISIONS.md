@@ -5682,3 +5682,12 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 **B3**：精确 key / 同参 / 近邻预算用尽 ⇒ `_locked_skip`：不写 rejected_at_gate、不计 template_breaker、不记台账丢弃，`state.locked_skip_count`+1，打 `[LOCKED-SKIP]`；判据本身不变。`evolve.py` 调用点需按 `evolve_gate.is_locked_skip(why)` 跳过 tested_count/拒绝统计——**evolve.py 不在本次写入范围，未改**，见交付遗留。**（2026-11-26 补：B3 已完成——`evolve.py` 在 `_final_gate` 后 `if not info and is_locked_skip(why): continue`，不计 tested_count、不进 rejected/structure_reject、不做因子扣分；其他判据未动；`test_d155c_dsr_denoise.test_b3_evolve_locked_skip_not_counted` 锁定。）**
 **审计行**：`[DSR]` 行追加 `t_samples= years= V_mode=`。
 **开关/回退**：`DSR_V_MODE=legacy` ⇒ D-147 逐字节行为（diag 不新增键、返回值与 `[DSR-D147]` 行不变，matched_var 原值返回）；默认 `denoised`。
+
+### D-155 线上复查结论（2026-11-27 19:10，窗口 2026-11-26 21:02:23 起，94,707 行日志）
+**(1) 线上 PASS**：Traceback 0；unknown_gate 0；终审 `[DSR] cyc=` 79 行，全部 `V_mode=denoised`；cycle 18178→18344；服务 active，PID 442948，NRestarts=11，全部为"存活超 110 分钟，主动回收进程"计划回收（10 次），非崩溃；`[LOCKED-SKIP]` 2 次、`[OOS-E]` 0 次；终审通过 0，种群 34/已验证 0。
+**(2) 暂不切 `FACTOR_MINER_MODE=on`**：LLM 通道仅 3 因子、2 个过 shadow 但只过初筛，台账无 IC 字段无法与非 shadow 比较；OSS 通道 36 入池、0 验证；btc_lead_lag 正 Sharpe 仅来自 1–5 笔成交（噪声）。重评条件：shadow 因子累计 ≥20 个带 IC/OOS 字段、且至少 1 个经终审验证后再评。
+**(3) 终审 0 通过根因**：
+- `var_trials` 由台账 V≈0.73 变为 ≈4.0–4.3 **是设计如此，非 bug**：`evolve_gate.py:1105-1106` 调 `dsr_effective.matched_var`（`dsr_effective.py:301-328`），V_eff = max(V_true + σ²_null(候选 years), 0.5)，σ²_null = lo_noise_var(0, y) = 1/years（`:236-242`），即 D-155c 第 3 条"匹配候选样本长度"（回放空策略假阳性 14%→0%）。复算：cyc=18337 0.7309+1/0.28=4.302（日志 4.3024）；cyc=18338 0.7344+1/0.30=4.068（日志 4.0678）。比值不固定是因为加的是随 years 变化的常数项。
+- 真实主因是**样本期过短**：此前 24 条终审中 19 条 years≤0.37，p 全在 0.96–1.00；短样本下 σ²_null 大，SR0≈7.3–7.5，功效不足——属测量口径正确下的"真实无效/不可判定"，不是管线 bug。
+- 叠加因素：取数缺口（如 SKHYUSDT@15m 缺 87%）、regime 标签不足（大量 `[REGIME-GATE-ENTRY] 判定=LEGACY label_status=insufficient`）。
+- 结论：无管线 bug，不改代码、不降门槛；下一步应补长样本数据（≥1.6 年）而非放宽 DSR。
