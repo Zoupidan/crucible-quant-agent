@@ -435,7 +435,13 @@ def select_for_cycle(cycle, at=None, budget=None):
     b = max(1, min(b, n))
     c = int(cycle)
     start = (c * b) % n
-    return [syms[(start + i) % n] for i in range(b)]
+    picked = [syms[(start + i) % n] for i in range(b)]
+    # D-157：按可得历史年数分档（SEARCH_HISTORY_WEIGHT_MODE 默认 off ⇒ 原样返回）。
+    try:
+        import history_weight as _hw
+    except Exception:  # noqa: BLE001  模块缺失 fail-open
+        return picked
+    return _hw.filter_for_cycle(c, picked)
 
 
 def describe(at=None):

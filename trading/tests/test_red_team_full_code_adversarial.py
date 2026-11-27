@@ -1161,7 +1161,9 @@ class TestD006PureStdlib(unittest.TestCase):
             "tg_ceo_bridge",
             # D-145：假设注册表与多策略正交组合引擎（第一方纯标准库模块）。
             "hypothesis_registry",
-            "portfolio_engine"}
+            "portfolio_engine",
+            # D-157：按可得历史年数分档搜索子集（第一方纯标准库模块，universe 惰性导入）。
+            "history_weight"}
 
     def _collect_imports(self):
         bad = []
