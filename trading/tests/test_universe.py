@@ -58,6 +58,8 @@ class _Sandbox(unittest.TestCase):
                           ("UNIVERSE_FIXED", ["BTCUSDT"]),
                           ("UNIVERSE_SCHEDULE", self.path)):
             self._p.append(mock.patch.object(config, attr, val))
+        # D-157：生产 agent.env 设 SEARCH_HISTORY_WEIGHT_MODE=on；本契约测试锁的是轮转本身，须隔离。
+        self._p.append(mock.patch.dict(os.environ, {"SEARCH_HISTORY_WEIGHT_MODE": "off"}))
         for p in self._p:
             p.start()
         universe.reload()
