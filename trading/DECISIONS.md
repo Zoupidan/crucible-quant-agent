@@ -5725,3 +5725,39 @@ tag `pre-d149b`、`pre-d149-pooled`；VPS 备份 `/home/ubuntu/backup_d149_20261
 3. 等待数据自然积累。
 
 **附注**：BTCUSDT 缓存截至 11-26，比其他标的晚约一天（未处理）。
+
+## 120. D-157（2026-11-27）— 搜索子集按可得历史年数分档（不放宽统计门槛、不碰禁区文件）
+
+**背景**：D-156 判定终审样本期过短属 A 类（上市时间短）。短历史标的进终审基本必败，浪费终审算力。
+
+**VPS 缓存核对（20 个授权标的，年数按 tf 分别计算；15m 封顶 2.85 年）**
+| 标的 | 首根K线 | 15m 可得 | 1h 可得 |
+|---|---|---|---|
+| BTC/ETH/ZEC/SOL/NEAR/XRP/BNB/DOGE | 2021-11-26/27 | 2.85 | 5.00 |
+| HYPEUSDT | 2025-05-30 | 1.49 | 1.50 |
+| XAUUSDT | 2025-12-11 | 0.96 | 0.96 |
+| XAGUSDT | 2026-01-07 | 0.89 | 0.89 |
+| CLUSDT / BZUSDT | 2026-04-01 | 0.66 | 0.66 |
+| SNDKUSDT / MUUSDT | 2026-04-07 | 0.64 | 0.64 |
+| SOXLUSDT | 2026-05-15 | 0.54 | 0.54 |
+| SPCXUSDT | 2026-05-21 | 0.52 | 0.52 |
+| SKHYNIXUSDT | 2026-06-02 | 0.49 | 0.49 |
+| KORUUSDT | 2026-06-22 | 0.43 | 0.43 |
+| SKHYUSDT | 2026-07-10 | 0.38 | 0.38 |
+
+**改动**
+- 新增 `agent/history_weight.py`：`available_years(sym, tf)`（缓存首根→末根，按 tf 封顶，按 mtime 缓存，读失败 fail-open 并记 WARNING）；`filter_for_cycle(cycle, syms)`：主档 ≥1.6 年每轮保留，中档 1.0–1.6 年每 2 轮，影子档 <1.0 年每 4 轮；少于 MIN_SYMBOLS=6 时按年数降序补齐；保持输入顺序；只依赖 cycle 与缓存内容。
+- `agent/universe.py::select_for_cycle` 轮转后接入（惰性导入，导入失败 fail-open）。
+- 配置全走 env：`SEARCH_HISTORY_WEIGHT_MODE`（默认 off，off 时原样返回）、`SEARCH_HISTORY_MAIN_YEARS/SHADOW_YEARS/SHADOW_EVERY/MID_EVERY/MIN_SYMBOLS/TF`（默认 1h）。**未改 config.py。**
+- 测试：新增 `tests/test_d157_history_weight.py`（7 条）；`test_red_team_full_code_adversarial` 的第一方模块白名单登记 `history_weight`；`test_universe._Sandbox` 隔离 `SEARCH_HISTORY_WEIGHT_MODE=off`。
+- relax_ladder 第 3 级（:516 `_probe_universe_capacity`）口径为 `active_symbols()` 数量与缓存存在性，不经 `select_for_cycle`，不受本改动影响；第 3 级的预算 ×2 仍作用在轮转阶段，D-157 只在其后裁剪。
+
+**验证**：本地全量 `Ran 1838 tests`，`OK (skipped=13, expected failures=1)`；check_claims 无违规。VPS 上 `test_universe` 有 4 条失败（test_18/21/22/25），部署前的 universe.py 在生产目录同样失败、在干净 git 副本中通过 ⇒ 生产 agent.env（如 `UNIVERSE_CYCLE_BUDGET=10`）导致的既有环境差异，非 D-157 回归（未处理）。
+
+**部署**：VPS 备份 `backups/d157/`（`pre_d157.tgz`、`agent.env.pre_d157`、`test_universe.py.pre`）；md5 四个文件本地=远端；`agent.env` 追加 `SEARCH_HISTORY_WEIGHT_MODE=on`（原文件无此项）；VPS 提交 `3cf19fd`、`6a4a991`；19:46 重启。
+
+**线上**：cycle 18350 `in=20 keep=9`，剔除 11 个 <1.0 年标的，保留 8 个 5 年标的 + HYPE。重启时 18350 已由旧进程写入 20 标的授权侧车，新进程算出 9 标的，触发 `_write_auth_sidecar` 授权集变更保护，抛 1 次 RuntimeError；节点重试后通过（侧车 fp `ed25e0430ec5→60ee87ad4c79`）。属开关切换当轮的一次性现象。
+
+**回滚**：VPS 上把 `agent.env` 的 `SEARCH_HISTORY_WEIGHT_MODE` 改为 off（或 `cp backups/d157/agent.env.pre_d157 agent.env`）后 `sudo systemctl restart trading-agent`；代码回滚 `tar xzf backups/d157/pre_d157.tgz` 并删除 `agent/history_weight.py`。
+
+**基线（供对比）**：D-157 前 24h 终审 years ≤0.37 占 68/84。years 分布需更长时间观察。
